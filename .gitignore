@@ -1,0 +1,23 @@
+# Build outputs
+build/
+dist/
+*.exe
+*.spec
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+localpycs/
+
+# Config files (may contain sensitive info)
+config.json
+oss_config.json
+
+# Logs and temp files
+*.log
+*.tmp
+
+# IDE files
+.vscode/
+.idea/
