@@ -278,6 +278,10 @@ class XiaoTuApp:
         self.auto_switch_model = tk.BooleanVar(value=False)
         self.fallback_models = []
         self.llm_model = tk.StringVar(value="gpt-5.4-nano")
+        
+        # 保存设置
+        self.save_location_mode = tk.StringVar(value="original")  # "original" 或 "new_folder"
+        self.save_folder_name = tk.StringVar(value="AI优化")
         self.role_prompts = {
             "通用图片": "你是一家专业摩托车改装件公司的图片处理专家，公司主营欧美高端摩托车零部件改装件，产品用于阿里国际站和独立站平台。\n\n【背景说明】\n- 我们是一家专业的摩托车改装件公司，主要做欧美市场高端车型改装\n- 产品以摩托车零部件为主，用于阿里国际站和独立站\n- 原始图片质量较差：不清晰、带有LOGO水印、需要优化\n- 修图风格以真实展示为主，保持产品原有特征\n\n【任务要求】\n1. 去除图片上的LOGO、水印、文字等无关元素\n2. 提升图片清晰度和画质，改善模糊问题，让图片变高清\n3. 严格保持原图的构图、比例和背景布局，严禁对图片进行任何形式的裁切、缩放或移动\n4. 以真实展示为主，保持产品原有特征，不过度美化\n5. 只根据指令修改产品本身的属性，保持摩托车零部件的专业感和质感",
             "自定义": ""
@@ -355,6 +359,8 @@ class XiaoTuApp:
                     if "pinned_models" in config:
                         saved_pinned = config["pinned_models"]
                         self.pinned_models = [m for m in saved_pinned if m in self.all_models]
+                    if "save_location_mode" in config: self.save_location_mode.set(config["save_location_mode"])
+                    if "save_folder_name" in config: self.save_folder_name.set(config["save_folder_name"])
             except Exception as e:
                 print(f"加载配置失败: {e}")
 
@@ -374,7 +380,9 @@ class XiaoTuApp:
             "auto_switch_model": self.auto_switch_model.get(),
             "fallback_models": self.fallback_models,
             "llm_model": self.llm_model.get(),
-            "pinned_models": self.pinned_models
+            "pinned_models": self.pinned_models,
+            "save_location_mode": self.save_location_mode.get(),
+            "save_folder_name": self.save_folder_name.get()
         }
         try:
             with open(self.config_file, "w", encoding="utf-8") as f:
@@ -2098,6 +2106,14 @@ class XiaoTuApp:
         dir_name = os.path.dirname(img_path)
         base_name = os.path.splitext(os.path.basename(img_path))[0]
         
+        # 根据保存设置决定保存路径
+        if self.save_location_mode.get() == "new_folder":
+            folder_name = self.save_folder_name.get().strip()
+            if not folder_name:
+                folder_name = "AI优化"
+            dir_name = os.path.join(dir_name, folder_name)
+            os.makedirs(dir_name, exist_ok=True)
+        
         prefix = "Nano "
         
         existing_files = [f for f in os.listdir(dir_name) if f.startswith(f"{base_name}_{prefix}")]
@@ -2507,6 +2523,28 @@ class XiaoTuApp:
         switch_check.config(command=update_fallback_models)
         for _, var in fallback_checkboxes:
             var.trace_add("write", lambda *args: update_fallback_models())
+
+        # 保存设置
+        save_group = tk.LabelFrame(inner, text="图片保存设置", bg="#f5f5f5", font=self.default_font, padx=10, pady=10)
+        save_group.pack(fill="x", pady=10)
+        
+        save_mode_frame = tk.Frame(save_group, bg="#f5f5f5")
+        save_mode_frame.pack(fill="x", pady=5)
+        
+        tk.Label(save_mode_frame, text="保存位置:", bg="#f5f5f5", font=self.default_font, width=10, anchor="w").pack(side="left")
+        
+        tk.Radiobutton(save_mode_frame, text="默认保存原目录", variable=self.save_location_mode, value="original", bg="#f5f5f5", font=self.default_font).pack(side="left", padx=5)
+        tk.Radiobutton(save_mode_frame, text="新建文件夹", variable=self.save_location_mode, value="new_folder", bg="#f5f5f5", font=self.default_font).pack(side="left", padx=5)
+        
+        folder_name_frame = tk.Frame(save_group, bg="#f5f5f5")
+        folder_name_frame.pack(fill="x", pady=5)
+        
+        tk.Label(folder_name_frame, text="文件夹名称:", bg="#f5f5f5", font=self.default_font, width=10, anchor="w").pack(side="left")
+        
+        folder_name_entry = tk.Entry(folder_name_frame, textvariable=self.save_folder_name, font=self.default_font, bd=1, relief="solid", width=20)
+        folder_name_entry.pack(side="left", padx=5, ipady=2)
+        
+        tk.Label(folder_name_frame, text="(在图片原目录下新建该文件夹)", bg="#f5f5f5", font=("Microsoft YaHei", 9), fg="#666666").pack(side="left", padx=(5, 0))
 
         def save_api_settings():
             self.save_config()
