@@ -494,6 +494,7 @@ class XiaoTuApp:
                     self.root.after(100, lambda p=path: self.reveal_path(p))
                 elif m_type == "ai_reset":
                     self.ai_run_btn.config(state="normal", text="提交任务")
+                    self._pending_task_queue = []
                     
         except queue.Empty:
             pass
@@ -743,7 +744,10 @@ class XiaoTuApp:
         ai_btn_frame = tk.Frame(image_inner, bg="#f5f5f5")
         ai_btn_frame.pack(fill="x", pady=15)
         self.ai_run_btn = self.create_rounded_button(ai_btn_frame, "提交任务", self.start_ai_task, bg="#4A90D9", fg="white", width=btn_w)
-        self.ai_run_btn.pack(side="left", expand=True, fill="x")
+        self.ai_run_btn.pack(side="left", expand=True, fill="x", padx=(0, 5))
+        
+        self.ai_resubmit_btn = self.create_rounded_button(ai_btn_frame, "🔄 重新提交", self.confirm_resubmit, bg="#E74C3C", fg="white", width=btn_w)
+        self.ai_resubmit_btn.pack(side="left", expand=True, fill="x")
 
         # 表格提取图片功能面板
         self.excel_extract_panel = tk.Frame(inner_left, bg="#f5f5f5")
@@ -1698,6 +1702,205 @@ class XiaoTuApp:
         
         threading.Thread(target=self.process, args=(path, sheet, col, mode), daemon=True).start()
 
+    def confirm_resubmit(self):
+        result = messagebox.askyesno("确认重新提交", "确定要重新提交所有处理中的任务吗？\n\n这将取消当前正在处理的任务并重新提交。")
+        if result:
+            self.log("🔄 用户触发重新提交...")
+            self._resubmit_pending_tasks()
+
+    def _resubmit_pending_tasks(self):
+        """重新提交所有处理中的任务"""
+        if not hasattr(self, '_pending_task_queue') or not self._pending_task_queue:
+            self.log("⚠️ 没有正在处理中的任务")
+            return
+        
+        api_key = self.yumai_api_key.get().strip()
+        if not api_key:
+            messagebox.showwarning("提示", "请先在 API 设置中配置密钥。")
+            return
+        
+        pending_tasks = list(self._pending_task_queue)
+        self.log(f"📋 共 {len(pending_tasks)} 个任务需要重新提交...")
+        
+        def do_resubmit():
+            from openpyxl import load_workbook
+            total = len(pending_tasks)
+            completed_count = 0
+            failed_count = 0
+            lock = threading.Lock()
+            
+            nano_client = NanoAPIClient(api_key=api_key)
+            current_model = self.ai_model.get()
+            role_desc = self.ai_role.get()
+            aspect_ratio = self.nano_aspect_ratio.get() or "1:1"
+            image_size = self.nano_image_size.get() or "2K"
+            thinking_level = self.nano_thinking_level.get() or None
+            quality = self.gpt_quality.get() or "auto"
+            
+            def resubmit_single_task(task_info):
+                nonlocal completed_count, failed_count
+                index = task_info["index"]
+                img_path = task_info["img_path"]
+                current_prompt = task_info.get("prompt", role_desc)
+                images_list = task_info.get("images_list", [])
+                
+                try:
+                    self.log(f"[{index}/{total}] 重新提交任务: {os.path.basename(img_path)}")
+                    
+                    resp_data = nano_client.generate_media(
+                        prompt=current_prompt,
+                        images=images_list,
+                        aspect_ratio=aspect_ratio,
+                        image_size=image_size,
+                        thinking_level=thinking_level,
+                        quality=quality,
+                        count=1,
+                        model=current_model
+                    )
+                    
+                    data = resp_data.get("data", {}) if resp_data else {}
+                    result_url = None
+                    new_task_id = None
+                    
+                    if isinstance(data, list) and len(data) > 0:
+                        first_item = data[0]
+                        if isinstance(first_item, dict):
+                            result_url = first_item.get("url") or first_item.get("b64_json")
+                    
+                    if not result_url and isinstance(data, dict):
+                        task_ids = data.get("task_ids") or data.get("任务ids") or data.get("taskIds") or []
+                        if task_ids:
+                            new_task_id = task_ids[0] if isinstance(task_ids, list) else task_ids
+                        else:
+                            new_task_id = data.get("task_id") or data.get("taskId") or data.get("任务id")
+                    
+                    if not new_task_id and not result_url:
+                        new_task_id = resp_data.get("task_id") or resp_data.get("taskId") or resp_data.get("任务id")
+                    
+                    if result_url:
+                        self.log(f"[{index}/{total}] 重新提交后直接返回结果")
+                        self._download_and_save_ai_image(img_path, result_url)
+                        with lock:
+                            completed_count += 1
+                            self._update_progress(completed_count, failed_count, total)
+                        return
+                    
+                    if new_task_id:
+                        self.log(f"[{index}/{total}] 重新提交成功，新任务ID: {new_task_id}")
+                        
+                        timeout_minutes = self.ai_timeout_minutes.get()
+                        max_timeout_seconds = timeout_minutes * 60
+                        max_resubmit_retries = self.ai_retry_count.get()
+                        resubmit_retry = 0
+                        
+                        while resubmit_retry <= max_resubmit_retries:
+                            try:
+                                max_poll_retries = int(max_timeout_seconds / 3)
+                                poll_retries = 0
+                                poll_result_url = ""
+                                poll_start_time = time.time()
+                                
+                                while poll_retries < max_poll_retries:
+                                    elapsed = time.time() - poll_start_time
+                                    if elapsed > max_timeout_seconds:
+                                        raise Exception(f"任务超时({timeout_minutes}分钟)")
+                                    
+                                    try:
+                                        status_data = nano_client.get_task_status(new_task_id)
+                                        state = status_data.get("state", "")
+                                        is_final = status_data.get("is_final", False)
+                                        
+                                        if is_final:
+                                            if state == "success":
+                                                poll_result_url = status_data.get("result_url", "")
+                                                break
+                                            elif state == "failed":
+                                                error_msg = status_data.get("error", "未知错误")
+                                                raise Exception(f"任务失败: {error_msg}")
+                                    except Exception as e:
+                                        if "任务失败" in str(e) or "任务提交失败" in str(e) or "任务超时" in str(e):
+                                            raise
+                                    
+                                    threading.Event().wait(3)
+                                    poll_retries += 1
+                                
+                                if poll_result_url:
+                                    self.log(f"[{index}/{total}] 生图完成，正在下载图片...")
+                                    self._download_and_save_ai_image(img_path, poll_result_url)
+                                    with lock:
+                                        completed_count += 1
+                                        self._update_progress(completed_count, failed_count, total)
+                                    return
+                                else:
+                                    raise Exception("任务超时或未返回结果")
+                                
+                            except Exception as e:
+                                error_str = str(e)
+                                if resubmit_retry < max_resubmit_retries:
+                                    resubmit_retry += 1
+                                    self.log(f"[{index}/{total}] {error_str}，再次重新提交... ({resubmit_retry}/{max_resubmit_retries})")
+                                    
+                                    try:
+                                        retry_resp = nano_client.generate_media(
+                                            prompt=current_prompt,
+                                            images=images_list,
+                                            aspect_ratio=aspect_ratio,
+                                            image_size=image_size,
+                                            thinking_level=thinking_level,
+                                            quality=quality,
+                                            count=1,
+                                            model=current_model
+                                        )
+                                        retry_data = retry_resp.get("data", {}) if retry_resp else {}
+                                        if isinstance(retry_data, dict):
+                                            retry_task_ids = retry_data.get("task_ids") or retry_data.get("任务ids") or []
+                                            if retry_task_ids:
+                                                new_task_id = retry_task_ids[0] if isinstance(retry_task_ids, list) else retry_task_ids
+                                            else:
+                                                new_task_id = retry_data.get("task_id") or retry_data.get("taskId")
+                                        if not new_task_id:
+                                            new_task_id = retry_resp.get("task_id") or retry_resp.get("taskId")
+                                        if new_task_id:
+                                            self.log(f"[{index}/{total}] 再次重新提交成功，新任务ID: {new_task_id}")
+                                            continue
+                                        else:
+                                            raise Exception("未返回task_id")
+                                    except Exception as retry_err:
+                                        raise Exception(f"重新提交失败: {retry_err}")
+                                else:
+                                    with lock:
+                                        failed_count += 1
+                                        self._update_progress(completed_count, failed_count, total)
+                                    self.log(f"任务失败: {os.path.basename(img_path)} - {error_str}")
+                                    return
+                    else:
+                        raise Exception("重新提交未返回task_id或结果")
+                        
+                except Exception as e:
+                    with lock:
+                        failed_count += 1
+                        self._update_progress(completed_count, failed_count, total)
+                    self.log(f"重新提交失败: {os.path.basename(img_path)} - {e}")
+            
+            threads = []
+            for task_info in pending_tasks:
+                t = threading.Thread(target=resubmit_single_task, args=(task_info,), daemon=True)
+                threads.append(t)
+                t.start()
+            
+            for t in threads:
+                t.join()
+            
+            self.log(f"🎉 重新提交完成 - 成功: {completed_count}, 失败: {failed_count}")
+            self.msg_queue.put({"type": "done"})
+        
+        threading.Thread(target=do_resubmit, daemon=True).start()
+
+    def _update_progress(self, completed, failed, total):
+        percent = ((completed + failed) / total) * 100 if total > 0 else 0
+        status_msg = f"AI 优化中: {completed}成功/{failed}失败/{total}总计"
+        self.msg_queue.put({"type": "progress", "percent": percent, "status": status_msg, "completed": completed, "total": total})
+
     def start_ai_task(self):
         self.newly_added_paths.clear()
 
@@ -2124,6 +2327,10 @@ class XiaoTuApp:
                 upload_and_submit(img_path, i)
             
             self.log(f"✅ 所有任务已提交，共 {len(task_queue)} 个任务在队列中")
+            
+            # 保存任务队列供重新提交使用
+            self._pending_task_queue = list(task_queue)
+            
             self.log(f"🔄 开始轮询任务状态...")
             
             poll_threads = []
