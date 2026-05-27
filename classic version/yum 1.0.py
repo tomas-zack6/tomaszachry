@@ -1703,15 +1703,37 @@ class XiaoTuApp:
         threading.Thread(target=self.process, args=(path, sheet, col, mode), daemon=True).start()
 
     def confirm_resubmit(self):
-        result = messagebox.askyesno("确认重新提交", "确定要重新提交所有处理中的任务吗？\n\n这将取消当前正在处理的任务并重新提交。")
+        pending_count = 0
+        failed_count = 0
+        
+        if hasattr(self, '_pending_task_queue') and self._pending_task_queue:
+            pending_count = len(self._pending_task_queue)
+        
+        if hasattr(self, '_failed_task_list') and self._failed_task_list:
+            failed_count = len(self._failed_task_list)
+        
+        if pending_count == 0 and failed_count == 0:
+            self.log("⚠️ 没有正在处理或失败的任务")
+            return
+        
+        msg = f"当前任务状态：\n\n"
+        msg += f"🔄 进行中：{pending_count} 个\n"
+        msg += f"❌ 已失败：{failed_count} 个\n"
+        msg += f"\n共 {pending_count + failed_count} 个任务将重新提交。\n\n确定要继续吗？"
+        
+        result = messagebox.askyesno("确认重新提交", msg)
         if result:
             self.log("🔄 用户触发重新提交...")
             self._resubmit_pending_tasks()
 
     def _resubmit_pending_tasks(self):
-        """重新提交所有处理中的任务"""
-        if not hasattr(self, '_pending_task_queue') or not self._pending_task_queue:
-            self.log("⚠️ 没有正在处理中的任务")
+        """重新提交所有处理中和失败的任务"""
+        pending_tasks = list(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else []
+        failed_tasks = list(self._failed_task_list) if hasattr(self, '_failed_task_list') else []
+        
+        all_tasks = pending_tasks + failed_tasks
+        if not all_tasks:
+            self.log("⚠️ 没有正在处理或失败的任务")
             return
         
         api_key = self.yumai_api_key.get().strip()
@@ -1719,12 +1741,10 @@ class XiaoTuApp:
             messagebox.showwarning("提示", "请先在 API 设置中配置密钥。")
             return
         
-        pending_tasks = list(self._pending_task_queue)
-        self.log(f"📋 共 {len(pending_tasks)} 个任务需要重新提交...")
+        self.log(f"📋 共 {len(all_tasks)} 个任务需要重新提交（进行中: {len(pending_tasks)}, 已失败: {len(failed_tasks)}）...")
         
         def do_resubmit():
-            from openpyxl import load_workbook
-            total = len(pending_tasks)
+            total = len(all_tasks)
             completed_count = 0
             failed_count = 0
             lock = threading.Lock()
@@ -1883,7 +1903,7 @@ class XiaoTuApp:
                     self.log(f"重新提交失败: {os.path.basename(img_path)} - {e}")
             
             threads = []
-            for task_info in pending_tasks:
+            for task_info in all_tasks:
                 t = threading.Thread(target=resubmit_single_task, args=(task_info,), daemon=True)
                 threads.append(t)
                 t.start()
@@ -1903,6 +1923,8 @@ class XiaoTuApp:
 
     def start_ai_task(self):
         self.newly_added_paths.clear()
+        self._pending_task_queue = []
+        self._failed_task_list = []
 
         selected = list(self.selected_paths)
         image_paths = [p for p in selected if os.path.isfile(p) and os.path.splitext(p)[1].lower() in ('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp')]
@@ -2187,6 +2209,19 @@ class XiaoTuApp:
                     self.msg_queue.put({"type": "progress", "percent": percent, "status": status_msg, "completed": completed_count, "total": total})
                 self.log(f"提交失败: {os.path.basename(img_path)} - {e}")
                 self.msg_queue.put({"type": "ai_failed", "path": img_path, "error": str(e)})
+                # 记录失败任务供重新提交
+                if hasattr(self, '_failed_task_list'):
+                    self._failed_task_list.append({
+                        "index": index,
+                        "img_path": img_path,
+                        "prompt": current_prompt if 'current_prompt' in locals() else "",
+                        "images_list": images_list if 'images_list' in locals() else [],
+                        "aspect_ratio": aspect_ratio if 'aspect_ratio' in locals() else "1:1",
+                        "image_size": image_size if 'image_size' in locals() else "2K",
+                        "thinking_level": thinking_level if 'thinking_level' in locals() else None,
+                        "quality": quality if 'quality' in locals() else "auto",
+                        "model": model_to_use if 'model_to_use' in locals() else self.ai_model.get()
+                    })
 
         def poll_and_download(task_info):
             nonlocal completed_count, failed_count
@@ -2318,6 +2353,19 @@ class XiaoTuApp:
                             self.msg_queue.put({"type": "progress", "percent": percent, "status": status_msg, "completed": completed_count, "total": total})
                         self.log(f"任务失败: {os.path.basename(img_path)} - {error_str}")
                         self.msg_queue.put({"type": "ai_failed", "path": img_path, "error": error_str})
+                        # 记录失败任务供重新提交
+                        if hasattr(self, '_failed_task_list'):
+                            self._failed_task_list.append({
+                                "index": index,
+                                "img_path": img_path,
+                                "prompt": current_prompt,
+                                "images_list": images_list,
+                                "aspect_ratio": aspect_ratio,
+                                "image_size": image_size,
+                                "thinking_level": thinking_level,
+                                "quality": quality,
+                                "model": current_model
+                            })
                         return
 
         try:
