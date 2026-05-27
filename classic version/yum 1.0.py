@@ -282,6 +282,9 @@ class XiaoTuApp:
         # 保存设置
         self.save_location_mode = tk.StringVar(value="original")  # "original" 或 "new_folder"
         self.save_folder_name = tk.StringVar(value="AI优化")
+        
+        # 超时设置
+        self.ai_timeout_minutes = tk.IntVar(value=10)  # 超时时间（分钟）
         self.role_prompts = {
             "通用图片": "你是一家专业摩托车改装件公司的图片处理专家，公司主营欧美高端摩托车零部件改装件，产品用于阿里国际站和独立站平台。\n\n【背景说明】\n- 我们是一家专业的摩托车改装件公司，主要做欧美市场高端车型改装\n- 产品以摩托车零部件为主，用于阿里国际站和独立站\n- 原始图片质量较差：不清晰、带有LOGO水印、需要优化\n- 修图风格以真实展示为主，保持产品原有特征\n\n【任务要求】\n1. 去除图片上的LOGO、水印、文字等无关元素\n2. 提升图片清晰度和画质，改善模糊问题，让图片变高清\n3. 严格保持原图的构图、比例和背景布局，严禁对图片进行任何形式的裁切、缩放或移动\n4. 以真实展示为主，保持产品原有特征，不过度美化\n5. 只根据指令修改产品本身的属性，保持摩托车零部件的专业感和质感",
             "自定义": ""
@@ -361,6 +364,7 @@ class XiaoTuApp:
                         self.pinned_models = [m for m in saved_pinned if m in self.all_models]
                     if "save_location_mode" in config: self.save_location_mode.set(config["save_location_mode"])
                     if "save_folder_name" in config: self.save_folder_name.set(config["save_folder_name"])
+                    if "ai_timeout_minutes" in config: self.ai_timeout_minutes.set(config["ai_timeout_minutes"])
             except Exception as e:
                 print(f"加载配置失败: {e}")
 
@@ -382,7 +386,8 @@ class XiaoTuApp:
             "llm_model": self.llm_model.get(),
             "pinned_models": self.pinned_models,
             "save_location_mode": self.save_location_mode.get(),
-            "save_folder_name": self.save_folder_name.get()
+            "save_folder_name": self.save_folder_name.get(),
+            "ai_timeout_minutes": self.ai_timeout_minutes.get()
         }
         try:
             with open(self.config_file, "w", encoding="utf-8") as f:
@@ -713,6 +718,27 @@ class XiaoTuApp:
         
         self.ai_settings_btn = self.create_rounded_button(role_btn_frame4, "⚙️ AI角色设置", self.open_ai_settings, bg="#4A90D9", fg="white", width=role_btn_w)
         self.ai_settings_btn.pack(expand=True, fill="x")
+
+        # 保存设置区域
+        save_setting_frame = tk.Frame(image_inner, bg="#f5f5f5")
+        save_setting_frame.pack(fill="x", pady=(8, 0))
+        
+        save_setting_label = tk.Label(save_setting_frame, text="图片保存位置:", bg="#f5f5f5", font=("Microsoft YaHei", 9, "bold"), fg="#333333")
+        save_setting_label.pack(anchor="w", padx=5)
+        
+        save_radio_frame = tk.Frame(save_setting_frame, bg="#f5f5f5")
+        save_radio_frame.pack(fill="x", pady=(2, 5), padx=5)
+        
+        tk.Radiobutton(save_radio_frame, text="默认保存原目录", variable=self.save_location_mode, value="original", bg="#f5f5f5", font=self.default_font).pack(side="left", padx=5)
+        tk.Radiobutton(save_radio_frame, text="新建文件夹", variable=self.save_location_mode, value="new_folder", bg="#f5f5f5", font=self.default_font).pack(side="left", padx=5)
+        
+        save_folder_entry_frame = tk.Frame(save_setting_frame, bg="#f5f5f5")
+        save_folder_entry_frame.pack(fill="x", pady=(0, 5), padx=5)
+        
+        tk.Label(save_folder_entry_frame, text="文件夹名称:", bg="#f5f5f5", font=self.default_font).pack(side="left")
+        folder_name_entry_main = tk.Entry(save_folder_entry_frame, textvariable=self.save_folder_name, font=self.default_font, bd=1, relief="solid", width=15)
+        folder_name_entry_main.pack(side="left", padx=5, ipady=2)
+        tk.Label(save_folder_entry_frame, text="(在图片原目录下新建)", bg="#f5f5f5", font=("Microsoft YaHei", 8), fg="#666666").pack(side="left")
 
         ai_btn_frame = tk.Frame(image_inner, bg="#f5f5f5")
         ai_btn_frame.pack(fill="x", pady=15)
@@ -1940,7 +1966,14 @@ class XiaoTuApp:
                             "img_path": img_path,
                             "task_id": task_id,
                             "nano_client": nano_client,
-                            "status": "pending"
+                            "status": "pending",
+                            "prompt": current_prompt,
+                            "images_list": images_list,
+                            "aspect_ratio": aspect_ratio,
+                            "image_size": image_size,
+                            "thinking_level": thinking_level,
+                            "quality": quality,
+                            "model": model_to_use
                         })
                 
             except Exception as e:
@@ -1960,53 +1993,129 @@ class XiaoTuApp:
             task_id = task_info["task_id"]
             nano_client = task_info["nano_client"]
             
-            self.log(f"[{index}/{total}] 开始轮询任务: {task_id}")
+            # 用于超时重试的信息
+            current_prompt = task_info.get("prompt", "")
+            images_list = task_info.get("images_list", [])
+            aspect_ratio = task_info.get("aspect_ratio", "1:1")
+            image_size = task_info.get("image_size", "2K")
+            thinking_level = task_info.get("thinking_level")
+            quality = task_info.get("quality", "auto")
+            current_model = task_info.get("model", self.ai_model.get())
             
-            try:
-                max_poll_retries = 150
-                poll_retries = 0
-                result_url = ""
-                
-                while poll_retries < max_poll_retries:
-                    try:
-                        status_data = nano_client.get_task_status(task_id)
-                        state = status_data.get("state", "")
-                        is_final = status_data.get("is_final", False)
-                        
-                        if is_final:
-                            if state == "success":
-                                result_url = status_data.get("result_url", "")
-                                break
-                            elif state == "failed":
-                                error_msg = status_data.get("error", "未知错误")
-                                raise Exception(f"任务失败: {error_msg}")
-                    except Exception as e:
-                        if "任务失败" in str(e) or "任务提交失败" in str(e):
-                            raise
-                        
-                    threading.Event().wait(3)
-                    poll_retries += 1
-                
-                if result_url:
-                    self.log(f"[{index}/{total}] 生图完成，正在下载图片...")
-                    self._download_and_save_ai_image(img_path, result_url)
+            timeout_minutes = self.ai_timeout_minutes.get()
+            max_timeout_seconds = timeout_minutes * 60
+            max_resubmit_retries = self.ai_retry_count.get()
+            resubmit_retry = 0
+            
+            self.log(f"[{index}/{total}] 开始轮询任务: {task_id} (超时: {timeout_minutes}分钟)")
+            
+            while resubmit_retry <= max_resubmit_retries:
+                try:
+                    max_poll_retries = int(max_timeout_seconds / 3)
+                    poll_retries = 0
+                    result_url = ""
+                    start_time = time.time()
                     
-                    with lock:
-                        completed_count += 1
-                        percent = ((completed_count + failed_count) / total) * 100
-                        status_msg = f"AI 优化中: {completed_count}成功/{failed_count}失败/{total}总计"
-                        self.msg_queue.put({"type": "progress", "percent": percent, "status": status_msg, "completed": completed_count, "total": total})
-                else:
-                    raise Exception("任务超时或未返回结果")
-                
-            except Exception as e:
-                with lock:
-                    failed_count += 1
-                    percent = ((completed_count + failed_count) / total) * 100
-                    status_msg = f"AI 优化中: {completed_count}成功/{failed_count}失败/{total}总计"
-                    self.msg_queue.put({"type": "progress", "percent": percent, "status": status_msg, "completed": completed_count, "total": total})
-                self.log(f"任务失败: {os.path.basename(img_path)} - {e}")
-                self.msg_queue.put({"type": "ai_failed", "path": img_path, "error": str(e)})
+                    while poll_retries < max_poll_retries:
+                        elapsed = time.time() - start_time
+                        if elapsed > max_timeout_seconds:
+                            raise Exception(f"任务超时({timeout_minutes}分钟)")
+                        
+                        try:
+                            status_data = nano_client.get_task_status(task_id)
+                            state = status_data.get("state", "")
+                            is_final = status_data.get("is_final", False)
+                            
+                            if is_final:
+                                if state == "success":
+                                    result_url = status_data.get("result_url", "")
+                                    break
+                                elif state == "failed":
+                                    error_msg = status_data.get("error", "未知错误")
+                                    raise Exception(f"任务失败: {error_msg}")
+                        except Exception as e:
+                            if "任务失败" in str(e) or "任务提交失败" in str(e) or "任务超时" in str(e):
+                                raise
+                            
+                        threading.Event().wait(3)
+                        poll_retries += 1
+                    
+                    if result_url:
+                        self.log(f"[{index}/{total}] 生图完成，正在下载图片...")
+                        self._download_and_save_ai_image(img_path, result_url)
+                        
+                        with lock:
+                            completed_count += 1
+                            percent = ((completed_count + failed_count) / total) * 100
+                            status_msg = f"AI 优化中: {completed_count}成功/{failed_count}失败/{total}总计"
+                            self.msg_queue.put({"type": "progress", "percent": percent, "status": status_msg, "completed": completed_count, "total": total})
+                        return
+                    else:
+                        raise Exception("任务超时或未返回结果")
+                    
+                except Exception as e:
+                    error_str = str(e)
+                    if resubmit_retry < max_resubmit_retries:
+                        resubmit_retry += 1
+                        self.log(f"[{index}/{total}] {error_str}，正在重新提交任务... ({resubmit_retry}/{max_resubmit_retries})")
+                        
+                        try:
+                            resp_data = nano_client.generate_media(
+                                prompt=current_prompt,
+                                images=images_list,
+                                aspect_ratio=aspect_ratio,
+                                image_size=image_size,
+                                thinking_level=thinking_level,
+                                quality=quality,
+                                count=1,
+                                model=current_model
+                            )
+                            
+                            data = resp_data.get("data", {}) if resp_data else {}
+                            new_task_id = None
+                            
+                            if isinstance(data, list) and len(data) > 0:
+                                first_item = data[0]
+                                if isinstance(first_item, dict):
+                                    result_url = first_item.get("url") or first_item.get("b64_json")
+                                    if result_url:
+                                        self.log(f"[{index}/{total}] 重新提交后直接返回结果")
+                                        self._download_and_save_ai_image(img_path, result_url)
+                                        with lock:
+                                            completed_count += 1
+                                            percent = ((completed_count + failed_count) / total) * 100
+                                            status_msg = f"AI 优化中: {completed_count}成功/{failed_count}失败/{total}总计"
+                                            self.msg_queue.put({"type": "progress", "percent": percent, "status": status_msg, "completed": completed_count, "total": total})
+                                        return
+                            
+                            if isinstance(data, dict):
+                                task_ids = data.get("task_ids") or data.get("任务ids") or data.get("taskIds") or []
+                                if task_ids:
+                                    new_task_id = task_ids[0] if isinstance(task_ids, list) else task_ids
+                                else:
+                                    new_task_id = data.get("task_id") or data.get("taskId") or data.get("任务id")
+                            
+                            if not new_task_id:
+                                new_task_id = resp_data.get("task_id") or resp_data.get("taskId") or resp_data.get("任务id")
+                            
+                            if new_task_id:
+                                task_id = new_task_id
+                                self.log(f"[{index}/{total}] 重新提交成功，新任务ID: {task_id}")
+                                continue
+                            else:
+                                raise Exception("重新提交未返回task_id")
+                                
+                        except Exception as submit_err:
+                            raise Exception(f"重新提交失败: {submit_err}")
+                    else:
+                        with lock:
+                            failed_count += 1
+                            percent = ((completed_count + failed_count) / total) * 100
+                            status_msg = f"AI 优化中: {completed_count}成功/{failed_count}失败/{total}总计"
+                            self.msg_queue.put({"type": "progress", "percent": percent, "status": status_msg, "completed": completed_count, "total": total})
+                        self.log(f"任务失败: {os.path.basename(img_path)} - {error_str}")
+                        self.msg_queue.put({"type": "ai_failed", "path": img_path, "error": error_str})
+                        return
 
         try:
             self.log(f"📋 开始批量提交 {total} 个任务...")
@@ -2486,6 +2595,18 @@ class XiaoTuApp:
         
         tk.Label(ai_retry_row, text="(1-99次，生图任务失败时自动重试)", bg="#f5f5f5", font=("Microsoft YaHei", 9), fg="#666666").pack(side="left", padx=(5, 0))
 
+        timeout_group = tk.LabelFrame(inner, text="生图任务超时设置", bg="#f5f5f5", font=self.default_font, padx=10, pady=10)
+        timeout_group.pack(fill="x", pady=10)
+        
+        timeout_row = tk.Frame(timeout_group, bg="#f5f5f5")
+        timeout_row.pack(fill="x", pady=5)
+        tk.Label(timeout_row, text="超时时间(分钟):", bg="#f5f5f5", font=self.default_font, width=15, anchor="w").pack(side="left")
+        
+        timeout_spinbox = tk.Spinbox(timeout_row, from_=1, to=120, textvariable=self.ai_timeout_minutes, font=self.default_font, width=5, state="readonly")
+        timeout_spinbox.pack(side="left", padx=5)
+        
+        tk.Label(timeout_row, text="(1-120分钟，超时后自动重新提交任务)", bg="#f5f5f5", font=("Microsoft YaHei", 9), fg="#666666").pack(side="left", padx=(5, 0))
+
         switch_group = tk.LabelFrame(inner, text="失败自动切换模型设置", bg="#f5f5f5", font=self.default_font, padx=10, pady=10)
         switch_group.pack(fill="x", pady=10)
         
@@ -2523,28 +2644,6 @@ class XiaoTuApp:
         switch_check.config(command=update_fallback_models)
         for _, var in fallback_checkboxes:
             var.trace_add("write", lambda *args: update_fallback_models())
-
-        # 保存设置
-        save_group = tk.LabelFrame(inner, text="图片保存设置", bg="#f5f5f5", font=self.default_font, padx=10, pady=10)
-        save_group.pack(fill="x", pady=10)
-        
-        save_mode_frame = tk.Frame(save_group, bg="#f5f5f5")
-        save_mode_frame.pack(fill="x", pady=5)
-        
-        tk.Label(save_mode_frame, text="保存位置:", bg="#f5f5f5", font=self.default_font, width=10, anchor="w").pack(side="left")
-        
-        tk.Radiobutton(save_mode_frame, text="默认保存原目录", variable=self.save_location_mode, value="original", bg="#f5f5f5", font=self.default_font).pack(side="left", padx=5)
-        tk.Radiobutton(save_mode_frame, text="新建文件夹", variable=self.save_location_mode, value="new_folder", bg="#f5f5f5", font=self.default_font).pack(side="left", padx=5)
-        
-        folder_name_frame = tk.Frame(save_group, bg="#f5f5f5")
-        folder_name_frame.pack(fill="x", pady=5)
-        
-        tk.Label(folder_name_frame, text="文件夹名称:", bg="#f5f5f5", font=self.default_font, width=10, anchor="w").pack(side="left")
-        
-        folder_name_entry = tk.Entry(folder_name_frame, textvariable=self.save_folder_name, font=self.default_font, bd=1, relief="solid", width=20)
-        folder_name_entry.pack(side="left", padx=5, ipady=2)
-        
-        tk.Label(folder_name_frame, text="(在图片原目录下新建该文件夹)", bg="#f5f5f5", font=("Microsoft YaHei", 9), fg="#666666").pack(side="left", padx=(5, 0))
 
         def save_api_settings():
             self.save_config()
