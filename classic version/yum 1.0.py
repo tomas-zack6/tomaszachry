@@ -2226,10 +2226,7 @@ class XiaoTuApp:
                 
                 if result_url:
                     safe_log(f"[{index}/{total}] 生图完成，正在下载图片...")
-                    save_path = self.download_and_save_ai_image(img_path, result_url)
-                    
-                    if save_path:
-                        self.newly_added_paths.add(save_path)
+                    self._download_and_save_ai_image(img_path, result_url)
                     
                     # 从待处理队列中移除已完成的任务
                     if hasattr(self, '_pending_task_queue'):
