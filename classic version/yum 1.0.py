@@ -1782,6 +1782,10 @@ class XiaoTuApp:
             failed_count = 0
             lock = threading.Lock()
             
+            # 同步全局总任务数
+            with lock:
+                self.total_tasks = max(self.total_tasks, total)
+            
             nano_client = NanoAPIClient(api_key=api_key)
             current_model = self.ai_model.get()
             role_desc = self.ai_role.get()
@@ -1791,7 +1795,7 @@ class XiaoTuApp:
             quality = self.gpt_quality.get() or "auto"
             
             def resubmit_single_task(task_info):
-                nonlocal completed_count, failed_count
+                nonlocal completed_count, failed_count, total
                 index = task_info["index"]
                 img_path = task_info["img_path"]
                 current_prompt = task_info.get("prompt", role_desc)
@@ -1903,6 +1907,9 @@ class XiaoTuApp:
                                 error_str = str(e)
                                 if resubmit_retry < max_resubmit_retries:
                                     resubmit_retry += 1
+                                    with lock:
+                                        total += 1
+                                        self.total_tasks = total
                                     self.log(f"[{index}/{total}] {error_str}，再次重新提交... ({resubmit_retry}/{max_resubmit_retries})")
                                     
                                     try:
@@ -1966,6 +1973,7 @@ class XiaoTuApp:
         threading.Thread(target=do_resubmit, daemon=True).start()
 
     def _update_progress(self, completed, failed, total, pending=None):
+        self.total_tasks = total  # 同步到全局供UI显示
         percent = ((completed + failed) / total) * 100 if total > 0 else 0
         pending_count = pending if pending is not None else (total - completed - failed)
         remaining = pending_count + failed
@@ -2058,6 +2066,7 @@ class XiaoTuApp:
         
         completed_count = 0
         failed_count = 0
+        total_tasks = total  # 动态总任务数，包含重试和新提交
         lock = threading.Lock()
         log_lock = threading.Lock()
         
@@ -2070,9 +2079,9 @@ class XiaoTuApp:
                 self.log(msg)
 
         def upload_and_submit(img_path, index):
-            nonlocal completed_count, failed_count
+            nonlocal completed_count, failed_count, total_tasks
             
-            safe_log(f"[{index}/{total}] 开始提交任务: {os.path.basename(img_path)}")
+            safe_log(f"[{index}/{total_tasks}] 开始提交任务: {os.path.basename(img_path)}")
             
             try:
                 current_prompt = role_desc
@@ -2228,7 +2237,7 @@ class XiaoTuApp:
                     raise Exception(f"任务提交失败: 未获取到task_id或结果")
                 
                 if result_url:
-                    safe_log(f"[{index}/{total}] 生图完成，正在下载图片...")
+                    safe_log(f"[{index}/{total_tasks}] 生图完成，正在下载图片...")
                     self._download_and_save_ai_image(img_path, result_url)
                     
                     # 从待处理队列中移除已完成的任务
@@ -2238,9 +2247,9 @@ class XiaoTuApp:
                     with lock:
                         completed_count += 1
                         pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                        self._update_progress(completed_count, failed_count, total, pending_count)
+                        self._update_progress(completed_count, failed_count, total_tasks, pending_count)
                 else:
-                    safe_log(f"[{index}/{total}] 任务ID: {task_id}，已加入队列")
+                    safe_log(f"[{index}/{total_tasks}] 任务ID: {task_id}，已加入队列")
                     
                     with task_queue_lock:
                         task_queue.append({
@@ -2280,7 +2289,7 @@ class XiaoTuApp:
                     })
 
         def poll_and_download(task_info):
-            nonlocal completed_count, failed_count
+            nonlocal completed_count, failed_count, total_tasks
             
             index = task_info["index"]
             img_path = task_info["img_path"]
@@ -2301,7 +2310,7 @@ class XiaoTuApp:
             max_resubmit_retries = self.ai_retry_count.get()
             resubmit_retry = 0
             
-            safe_log(f"[{index}/{total}] 开始轮询任务: {task_id} (超时: {timeout_minutes}分钟)")
+            safe_log(f"[{index}/{total_tasks}] 开始轮询任务: {task_id} (超时: {timeout_minutes}分钟)")
             
             while resubmit_retry <= max_resubmit_retries:
                 try:
@@ -2335,7 +2344,7 @@ class XiaoTuApp:
                         poll_retries += 1
                     
                     if result_url:
-                        safe_log(f"[{index}/{total}] 生图完成，正在下载图片...")
+                        safe_log(f"[{index}/{total_tasks}] 生图完成，正在下载图片...")
                         self._download_and_save_ai_image(img_path, result_url)
                         
                         # 从待处理队列中移除已完成的任务
@@ -2348,7 +2357,7 @@ class XiaoTuApp:
                         with lock:
                             completed_count += 1
                             pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                            self._update_progress(completed_count, failed_count, total, pending_count)
+                            self._update_progress(completed_count, failed_count, total_tasks, pending_count)
                         return
                     else:
                         raise Exception("任务超时或未返回结果")
@@ -2357,7 +2366,9 @@ class XiaoTuApp:
                     error_str = str(e)
                     if resubmit_retry < max_resubmit_retries:
                         resubmit_retry += 1
-                        safe_log(f"[{index}/{total}] {error_str}，正在重新提交任务... ({resubmit_retry}/{max_resubmit_retries})")
+                        with lock:
+                            total_tasks += 1
+                        safe_log(f"[{index}/{total_tasks}] {error_str}，正在重新提交任务... ({resubmit_retry}/{max_resubmit_retries})")
                         
                         try:
                             resp_data = nano_client.generate_media(
@@ -2379,12 +2390,12 @@ class XiaoTuApp:
                                 if isinstance(first_item, dict):
                                     result_url = first_item.get("url") or first_item.get("b64_json")
                                     if result_url:
-                                        safe_log(f"[{index}/{total}] 重新提交后直接返回结果")
+                                        safe_log(f"[{index}/{total_tasks}] 重新提交后直接返回结果")
                                         self._download_and_save_ai_image(img_path, result_url)
                                         with lock:
                                             completed_count += 1
                                             pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                                            self._update_progress(completed_count, failed_count, total, pending_count)
+                                            self._update_progress(completed_count, failed_count, total_tasks, pending_count)
                                         return
                             
                             if isinstance(data, dict):
@@ -2399,7 +2410,7 @@ class XiaoTuApp:
                             
                             if new_task_id:
                                 task_id = new_task_id
-                                safe_log(f"[{index}/{total}] 重新提交成功，新任务ID: {task_id}")
+                                safe_log(f"[{index}/{total_tasks}] 重新提交成功，新任务ID: {task_id}")
                                 continue
                             else:
                                 raise Exception("重新提交未返回task_id")
@@ -2410,7 +2421,7 @@ class XiaoTuApp:
                         with lock:
                             failed_count += 1
                             pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                            self._update_progress(completed_count, failed_count, total, pending_count)
+                            self._update_progress(completed_count, failed_count, total_tasks, pending_count)
                         safe_log(f"任务失败: {os.path.basename(img_path)} - {error_str}")
                         self.msg_queue.put({"type": "ai_failed", "path": img_path, "error": error_str})
                         # 记录失败任务供重新提交
