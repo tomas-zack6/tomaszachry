@@ -1847,6 +1847,14 @@ class XiaoTuApp:
                                 if poll_result_url:
                                     self.log(f"[{index}/{total}] 生图完成，正在下载图片...")
                                     self._download_and_save_ai_image(img_path, poll_result_url)
+                                    
+                                    # 从待处理队列中移除已完成的任务
+                                    if hasattr(self, '_pending_task_queue'):
+                                        self._pending_task_queue = [t for t in self._pending_task_queue if t["index"] != index]
+                                    # 从失败列表中移除（如果存在）
+                                    if hasattr(self, '_failed_task_list'):
+                                        self._failed_task_list = [t for t in self._failed_task_list if t["index"] != index]
+                                    
                                     with lock:
                                         completed_count += 1
                                         self._update_progress(completed_count, failed_count, total)
@@ -2177,6 +2185,10 @@ class XiaoTuApp:
                     if save_path:
                         self.newly_added_paths.add(save_path)
                     
+                    # 从待处理队列中移除已完成的任务
+                    if hasattr(self, '_pending_task_queue'):
+                        self._pending_task_queue = [t for t in self._pending_task_queue if t["index"] != index]
+                    
                     with lock:
                         completed_count += 1
                         percent = ((completed_count + failed_count) / total) * 100
@@ -2281,6 +2293,13 @@ class XiaoTuApp:
                     if result_url:
                         self.log(f"[{index}/{total}] 生图完成，正在下载图片...")
                         self._download_and_save_ai_image(img_path, result_url)
+                        
+                        # 从待处理队列中移除已完成的任务
+                        if hasattr(self, '_pending_task_queue'):
+                            self._pending_task_queue = [t for t in self._pending_task_queue if t["index"] != index]
+                        # 从失败列表中移除（如果存在）
+                        if hasattr(self, '_failed_task_list'):
+                            self._failed_task_list = [t for t in self._failed_task_list if t["index"] != index]
                         
                         with lock:
                             completed_count += 1
