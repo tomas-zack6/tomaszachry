@@ -285,6 +285,7 @@ class XiaoTuApp:
         
         # 超时设置
         self.ai_timeout_minutes = tk.IntVar(value=10)  # 超时时间（分钟）
+        self.file_name_suffix = tk.StringVar(value="Nano")  # 文件名后缀
         self.role_prompts = {
             "通用图片": "你是一家专业摩托车改装件公司的图片处理专家，公司主营欧美高端摩托车零部件改装件，产品用于阿里国际站和独立站平台。\n\n【背景说明】\n- 我们是一家专业的摩托车改装件公司，主要做欧美市场高端车型改装\n- 产品以摩托车零部件为主，用于阿里国际站和独立站\n- 原始图片质量较差：不清晰、带有LOGO水印、需要优化\n- 修图风格以真实展示为主，保持产品原有特征\n\n【任务要求】\n1. 去除图片上的LOGO、水印、文字等无关元素\n2. 提升图片清晰度和画质，改善模糊问题，让图片变高清\n3. 严格保持原图的构图、比例和背景布局，严禁对图片进行任何形式的裁切、缩放或移动\n4. 以真实展示为主，保持产品原有特征，不过度美化\n5. 只根据指令修改产品本身的属性，保持摩托车零部件的专业感和质感",
             "自定义": ""
@@ -365,6 +366,7 @@ class XiaoTuApp:
                     if "save_location_mode" in config: self.save_location_mode.set(config["save_location_mode"])
                     if "save_folder_name" in config: self.save_folder_name.set(config["save_folder_name"])
                     if "ai_timeout_minutes" in config: self.ai_timeout_minutes.set(config["ai_timeout_minutes"])
+                    if "file_name_suffix" in config: self.file_name_suffix.set(config["file_name_suffix"])
             except Exception as e:
                 print(f"加载配置失败: {e}")
 
@@ -387,7 +389,8 @@ class XiaoTuApp:
             "pinned_models": self.pinned_models,
             "save_location_mode": self.save_location_mode.get(),
             "save_folder_name": self.save_folder_name.get(),
-            "ai_timeout_minutes": self.ai_timeout_minutes.get()
+            "ai_timeout_minutes": self.ai_timeout_minutes.get(),
+            "file_name_suffix": self.file_name_suffix.get()
         }
         try:
             with open(self.config_file, "w", encoding="utf-8") as f:
@@ -2546,7 +2549,10 @@ class XiaoTuApp:
             dir_name = os.path.join(dir_name, folder_name)
             os.makedirs(dir_name, exist_ok=True)
         
-        prefix = "Nano "
+        suffix = self.file_name_suffix.get().strip()
+        if not suffix:
+            suffix = "Nano"
+        prefix = f"{suffix} "
         
         existing_files = [f for f in os.listdir(dir_name) if f.startswith(f"{base_name}_{prefix}")]
         next_num = len(existing_files) + 1
@@ -2929,6 +2935,18 @@ class XiaoTuApp:
         timeout_spinbox.pack(side="left", padx=5)
         
         tk.Label(timeout_row, text="(1-120分钟，超时后自动重新提交任务)", bg="#f5f5f5", font=("Microsoft YaHei", 9), fg="#666666").pack(side="left", padx=(5, 0))
+
+        suffix_group = tk.LabelFrame(inner, text="文件名后缀设置", bg="#f5f5f5", font=self.default_font, padx=10, pady=10)
+        suffix_group.pack(fill="x", pady=10)
+        
+        suffix_row = tk.Frame(suffix_group, bg="#f5f5f5")
+        suffix_row.pack(fill="x", pady=5)
+        tk.Label(suffix_row, text="文件名后缀:", bg="#f5f5f5", font=self.default_font, width=15, anchor="w").pack(side="left")
+        
+        suffix_entry = tk.Entry(suffix_row, textvariable=self.file_name_suffix, font=self.default_font, width=15, bd=1, relief="solid")
+        suffix_entry.pack(side="left", padx=5)
+        
+        tk.Label(suffix_row, text="(默认 Nano，生成图片的文件名后缀，数字递增逻辑不变)", bg="#f5f5f5", font=("Microsoft YaHei", 9), fg="#666666").pack(side="left", padx=(5, 0))
 
         switch_group = tk.LabelFrame(inner, text="失败自动切换模型设置", bg="#f5f5f5", font=self.default_font, padx=10, pady=10)
         switch_group.pack(fill="x", pady=10)
