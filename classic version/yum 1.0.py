@@ -432,8 +432,11 @@ class XiaoTuApp:
         failed = getattr(self, 'failed_tasks', 0)
         pending = getattr(self, 'pending_tasks', 0)
         remaining = pending + failed
-        text = f"✅{completed} | 🔄{pending} | ❌{failed} | 剩余:{remaining}/{total}"
-        self.task_progress_label.config(text=text, fg="#ff0000" if remaining > 0 else "#00aa00")
+        
+        self.pending_label.config(text=str(pending))
+        self.failed_label.config(text=str(failed))
+        self.completed_label.config(text=str(completed))
+        self.remaining_label.config(text=f"({remaining}/{total})")
     
     def _update_status(self, text, is_error=False):
         """更新状态栏文字和样式（仅限主线程调用）"""
@@ -904,11 +907,28 @@ class XiaoTuApp:
                  font=("Microsoft YaHei", 9), padx=15)
         self.status_label.pack(side="left")
         
-        self.task_progress_label = tk.Label(status_frame, text="(0/0)", bg="#ffffff", font=("Microsoft YaHei", 10, "bold"), padx=10)
-        self.task_progress_label.pack(side="left")
+        self.pending_label = tk.Label(status_frame, text="0", bg="#ffffff", font=("Microsoft YaHei", 10, "bold"), fg="#4A90D9", padx=2)
+        self.pending_label.pack(side="left")
+        
+        self.sep1_label = tk.Label(status_frame, text="/", bg="#ffffff", font=("Microsoft YaHei", 10), fg="#999999", padx=0)
+        self.sep1_label.pack(side="left")
+        
+        self.failed_label = tk.Label(status_frame, text="0", bg="#ffffff", font=("Microsoft YaHei", 10, "bold"), fg="#E74C3C", padx=2)
+        self.failed_label.pack(side="left")
+        
+        self.sep2_label = tk.Label(status_frame, text="/", bg="#ffffff", font=("Microsoft YaHei", 10), fg="#999999", padx=0)
+        self.sep2_label.pack(side="left")
+        
+        self.completed_label = tk.Label(status_frame, text="0", bg="#ffffff", font=("Microsoft YaHei", 10, "bold"), fg="#27AE60", padx=2)
+        self.completed_label.pack(side="left")
+        
+        self.remaining_label = tk.Label(status_frame, text="(0/0)", bg="#ffffff", font=("Microsoft YaHei", 10), fg="#666666", padx=8)
+        self.remaining_label.pack(side="left")
         
         self.total_tasks = 0
         self.completed_tasks = 0
+        self.failed_tasks = 0
+        self.pending_tasks = 0
 
         # 右侧控制区：全选/取消 + 翻页
         control_frame = tk.Frame(footer, bg="#ffffff", padx=10)
