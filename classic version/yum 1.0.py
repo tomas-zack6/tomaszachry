@@ -2577,6 +2577,27 @@ class XiaoTuApp:
         self.msg_queue.put({"type": "ai_done", "path": save_path})
 
     def _download_and_save_ai_image(self, img_path, url):
+        # 检查是否已经下载保存过（重试场景下，第一次已成功）
+        dir_name = os.path.dirname(img_path)
+        base_name = os.path.splitext(os.path.basename(img_path))[0]
+        
+        if self.save_location_mode.get() == "new_folder":
+            folder_name = self.save_folder_name.get().strip()
+            if not folder_name:
+                folder_name = "AI优化"
+            dir_name = os.path.join(dir_name, folder_name)
+        
+        suffix = self.file_name_suffix.get().strip()
+        if not suffix:
+            suffix = "Nano"
+        prefix = f"{suffix} "
+        
+        if os.path.exists(dir_name):
+            existing_files = [f for f in os.listdir(dir_name) if f.startswith(f"{base_name}_{prefix}")]
+            if existing_files:
+                self.log(f"⏭️ 已存在: {existing_files[0]}，跳过重复下载")
+                return
+        
         max_download_retries = 3
         download_retry = 0
         last_error = ""
