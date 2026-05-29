@@ -1,0 +1,10 @@
+{
+  "timestamp": 1780049141.3296568,
+  "config_summary": {
+    "model": "gpt-image-2",
+    "prompt": "1. 去除图片上的LOGO、水印、文字，注意不要对图片进行任何形式的裁切、变形、缩放或移动\n2. 提升图片清晰度和画质\n3. 保持原图的比例，",
+    "save_suffix": "Nano",
+    "save_location_mode": "new_folder"
+  },
+  "tasks": []
+}

@@ -1,0 +1,48 @@
+QWEN 执行顺序摘要（简版）
+
+第一优先级：先止血，先稳定
+1. 建立 task_models.py
+2. 建立 task_store.py
+3. 统一进度统计口径
+4. 建立 download_service.py，完成“同任务只保存一次”
+5. 建立 task_manager.py
+6. 用 ThreadPoolExecutor 接管并发
+
+第二优先级：拆业务层
+7. 建立 ai_pipeline.py
+8. 建立 config_service.py
+9. 建立 http_client.py
+10. 规范 nano_client.py
+11. 建立 oss_client.py
+12. 建立 file_naming.py
+13. 建立 excel_extractor.py
+
+第三优先级：稳定性增强
+14. 建立 logger.py
+15. 增加 runtime snapshot
+16. 增加恢复未完成任务能力
+17. 增加日志裁剪
+18. 增加树刷新节流
+19. 增加 UI 更新节流
+
+第四优先级：清理与打包
+20. 清理 XiaoTuApp 中已迁出的旧逻辑
+21. 清理重复函数和废弃变量
+22. 回归验证
+23. 打包验证
+
+每阶段都必须验证的重点
+1. 单图任务正常
+2. 多图批量正常
+3. 自动超时重试正常
+4. 手动重试正常
+5. 同任务重复成功时只保存一次
+6. 中途增加任务后统计正确
+7. 日志不明显拖慢 UI
+8. 打包后可运行
+
+绝对不要做的事
+1. 不要继续在 ai_process 里堆补丁
+2. 不要继续新增散乱线程
+3. 不要继续用多个列表和局部变量混合统计任务状态
+4. 不要把 UI 控件直接耦合到核心业务层

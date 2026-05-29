@@ -1,0 +1,618 @@
+项目整改方案（交付 QWEN 执行）
+
+项目目标
+1. 将当前单文件 Tkinter 程序重构为可维护、可扩展、可稳定运行 300 个图片任务的桌面工具。
+2. 在不破坏现有核心业务能力的前提下，提升程序规范性、流畅性、稳定性、可恢复性、可调试性。
+3. 优先保证批量 AI 生图链路稳定：任务提交、轮询、自动重试、手动重试、重复成功去重下载、文件保存、进度统计、异常恢复。
+
+一、当前程序现状结论
+当前程序主要问题不是“功能不够”，而是“功能已经很多，但结构失控”。
+现状特征：
+1. 单文件超过 3200 行，UI、配置、网络请求、OSS 上传、任务调度、日志、Excel 提取、文件树刷新全部混在一个类中。
+2. 状态来源分散，既有 self 属性，也有局部变量，也有消息队列，存在状态重复、竞态、统计口径不一致风险。
+3. 线程模型粗放，存在大量手动 threading.Thread，缺少统一调度器、统一限流、统一生命周期管理。
+4. AI 任务链路复杂度已经较高：图片预处理、OSS 上传、模型提交、状态轮询、超时重试、手动重试、重复下载跳过、动态总数统计，这些逻辑现在都堆在一个函数里。
+5. UI 主线程通过 msg_queue + after 轮询更新，方向是对的，但消息类型散、边界不清、日志与状态混用。
+6. 面向 300 任务时，主要风险不在“能不能跑”，而在“会不会慢慢乱、卡、重复、统计错误、线程堆积、异常后无法恢复”。
+
+二、当前架构中的核心风险点
+
+A. 结构风险
+1. XiaoTuApp 职责过多，违反单一职责。
+2. OSSManager、NanoAPIClient、AI 流程、Excel 提取流程、UI 文件树逻辑没有明确边界。
+3. 很多逻辑只能“复制修改”，后续功能越加越乱。
+
+B. 并发风险
+1. 目前是每个轮询任务一个线程，300 任务时容易线程数过多。
+2. 提交阶段、轮询阶段、手动重试阶段都在各自创建线程，缺乏全局并发控制。
+3. 共享状态如 _pending_task_queue、_failed_task_list、newly_added_paths、total_tasks、completed_count 等，缺少统一状态容器。
+4. 列表被多个线程读写，虽然局部有 lock，但整体并非严格一致性设计。
+
+C. 状态一致性风险
+1. 总任务数、完成数、失败数、进行中数、剩余数现在来自多个来源，可能口径不一致。
+2. 自动重试、手动重试、新任务追加后，统计规则容易持续漂移。
+3. 同一逻辑中同时维护局部 total、self.total_tasks、pending list、failed list，未来很容易再出错。
+
+D. 下载与保存风险
+1. 当前重复下载跳过逻辑基于“目录中是否已有同名前缀文件”，这是可用的补丁，但不是最稳定的唯一去重方案。
+2. 更合理的是按“源任务唯一键”做结果去重，而不是只靠文件系统扫描。
+3. 目录扫描在高任务量下会重复触发，影响性能。
+
+E. UI 性能风险
+1. 日志量大时，Text 控件不断 insert，会越来越卡。
+2. 文件树频繁 reveal / refresh，300 任务时容易造成 UI 抖动和卡顿。
+3. after(100) 固定轮询队列是可行的，但消息过多时，UI 线程可能被刷新压力拖慢。
+
+F. 网络与外部依赖风险
+1. requests.Session 已有基础池，但配置偏小，且没有全局 API 客户端管理。
+2. 请求超时和错误分类不足，错误语义与重试策略没有完全分层。
+3. OSS 上传、模型提交、状态轮询都是 I/O 密集任务，应该有统一的重试/退避/限流策略。
+
+G. 容错与恢复风险
+1. 程序关闭时，任务上下文不会持久化，异常退出后无法恢复。
+2. 没有任务快照、检查点、崩溃恢复机制。
+3. 没有结构化运行报告，不利于排查问题。
+
+H. 可测试性风险
+1. 核心逻辑 deeply coupled 到 Tkinter 和 self，难以单独测试。
+2. 几乎没有清晰的纯函数层。
+3. 不拆分模块就很难做稳定性测试。
+
+三、整改总原则
+1. 先分层，再优化，不要直接在原函数里继续叠补丁。
+2. 先收敛状态模型，再收敛线程模型，再收敛 UI 更新模型。
+3. 保持现有业务行为基本不变，优先做“等价重构”。
+4. 所有整改要围绕“300 任务稳定运行”来设计，而不是只追求代码好看。
+5. 任何新增功能都必须进入统一任务模型，不能继续散落在 UI 事件回调中。
+
+四、建议的新架构
+建议拆成如下目录结构：
+
+app/
+  main.py
+  ui/
+    main_window.py
+    dialogs.py
+    tree_view.py
+    log_panel.py
+    status_bar.py
+  core/
+    config_service.py
+    task_models.py
+    task_store.py
+    task_manager.py
+    ai_pipeline.py
+    download_service.py
+    file_naming.py
+    excel_extractor.py
+    event_bus.py
+    runtime_state.py
+  infra/
+    nano_client.py
+    oss_client.py
+    http_client.py
+    logger.py
+    persistence.py
+  utils/
+    image_utils.py
+    path_utils.py
+    validators.py
+    time_utils.py
+
+五、模块职责定义
+
+1. ui/main_window.py
+职责：只负责界面布局、事件绑定、基础交互，不写业务算法。
+要求：
+- 不直接写 AI 提交、轮询、下载、保存逻辑。
+- 只调用 task_manager / config_service / excel_extractor 的接口。
+- 所有 UI 更新统一通过 event_bus 消费事件。
+
+2. core/task_models.py
+定义标准数据模型，建议使用 dataclass：
+- TaskStatus: CREATED / PREPARING / UPLOADING / SUBMITTING / QUEUED / POLLING / RETRYING / SUCCESS / FAILED / SKIPPED_DUPLICATE / CANCELED
+- RetryReason: SUBMIT_FAILED / POLL_TIMEOUT / POLL_FAILED / DOWNLOAD_FAILED / MANUAL_RESUBMIT
+- ImageTask
+  字段建议：
+  task_uid
+  source_path
+  source_name
+  display_index
+  original_task_id
+  current_task_id
+  attempt_no
+  submit_count
+  poll_count
+  status
+  error_message
+  result_url
+  saved_path
+  created_at
+  updated_at
+  prompt
+  model
+  images_list
+  timeout_seconds
+  save_dir
+  save_suffix
+  is_result_saved
+  is_duplicate_resolved
+  final_outcome
+
+3. core/task_store.py
+职责：统一管理所有任务状态。
+要求：
+- 内部用 dict[task_uid, ImageTask] 管理。
+- 所有状态修改必须走 store 方法，禁止业务代码直接改 list。
+- 提供聚合查询：
+  get_counts()
+  get_pending_tasks()
+  get_failed_tasks()
+  get_unfinished_tasks()
+  get_task_by_source_path()
+  mark_saved_once()
+- 用一个全局锁保护状态一致性。
+
+4. core/task_manager.py
+职责：统一任务编排，是整个系统核心。
+要求：
+- 负责接收 UI 提交的图片路径。
+- 创建任务记录。
+- 调用 ai_pipeline 处理任务。
+- 控制并发数量。
+- 对外发出统一事件：日志、进度、任务状态变化、完成通知、错误通知。
+- 负责“手动重试”“自动超时重试”“失败重试”的统一入口。
+
+5. core/ai_pipeline.py
+职责：封装单任务完整生命周期。
+建议拆成阶段函数：
+- prepare_input(task)
+- upload_images(task)
+- submit_generation(task)
+- poll_until_result(task)
+- handle_timeout_retry(task)
+- download_and_save(task)
+- finalize_task(task)
+
+要求：
+- 每个阶段只做一件事。
+- 每次状态变更都回写 task_store。
+- 所有异常都转成统一错误类型。
+
+6. core/download_service.py
+职责：下载和保存。
+要求：
+- 只负责下载结果、写文件、去重策略。
+- 不参与任务提交和轮询。
+- 提供 save_if_first_success(task, result_url)。
+
+7. core/file_naming.py
+职责：文件名策略统一管理。
+要求：
+- 支持原目录保存 / 新建文件夹保存。
+- 支持自定义后缀。
+- 支持数字递增。
+- 支持“同一 source_path 同一轮处理只保存一次”的判定。
+
+8. core/config_service.py
+职责：统一配置加载、校验、保存。
+要求：
+- 把 config.json 与 oss_config.json 统一抽象。
+- 提供默认值、字段校验、兼容老配置迁移。
+
+9. infra/http_client.py
+职责：统一 requests.Session、超时、连接池、User-Agent、错误包装。
+建议：
+- 单例 Session。
+- pool_connections >= 50
+- pool_maxsize >= 100
+- 标准超时配置。
+- 指数退避。
+
+10. infra/nano_client.py
+职责：只处理 API 协议，不写任务业务逻辑。
+方法：
+- generate_media(...)
+- get_task_status(task_id)
+- get_balance()
+
+11. infra/oss_client.py
+职责：只处理 OSS 上传，不写业务逻辑。
+方法：
+- upload_file(path)
+- validate_config()
+
+12. infra/logger.py
+职责：统一日志。
+要求：
+- 控制台日志
+- 文件日志
+- UI 日志事件
+- 结构化字段：task_uid, source_name, stage, attempt_no, model, status
+
+六、最关键的整改：统一任务状态模型
+
+当前最大问题不是线程多，而是“线程 + 列表 + 局部计数 + UI状态”混在一起。
+必须改成：
+
+唯一真相来源 = task_store
+
+所有计数一律实时聚合，不再人工维护多套局部统计。
+
+标准统计口径：
+1. submitted_total：用户提交的原始图片数。
+2. execution_total：实际执行次数 = 初始提交 + 自动重试 + 手动重试。
+3. success_total：最终成功保存数。
+4. failed_total：最终失败数。
+5. running_total：当前处于 PREPARING/UPLOADING/SUBMITTING/QUEUED/POLLING/RETRYING 的任务数。
+6. remaining_total：未终态任务数。
+7. duplicate_skipped_total：因重试后已有结果而跳过下载的次数。
+
+UI 显示建议：
+蓝色/红色/绿色 + (remaining/submitted_total)
+另外在详细信息中增加：
+执行次数 execution_total
+跳过重复 duplicate_skipped_total
+
+七、针对 300 任务的并发与调度方案
+
+当前问题：提交和轮询都开线程，容易失控。
+建议改为分阶段限流。
+
+推荐参数：
+1. 提交并发：4 到 8
+2. 轮询并发：20 到 40
+3. 下载并发：4 到 8
+4. OSS 上传并发：4 到 8
+
+推荐实现：
+- 使用 concurrent.futures.ThreadPoolExecutor
+- 不再直接为每个任务手工创建 Thread
+- 由 task_manager 统一持有：
+  submit_executor
+  poll_executor
+  download_executor
+
+调度原则：
+1. 提交成功后再进入轮询池。
+2. 轮询线程不要永久占用，可以采用短轮询任务重新投递，或每次轮询执行有限次后返回。
+3. 超时重试必须通过 task_manager 重新创建一次执行 attempt，而不是在同一个函数里无限嵌套。
+
+更推荐的稳定模型：
+- 一个任务对象有多次 attempt
+- 每次 attempt 是一个独立执行单元
+- 任务最终只允许一个成功结果落盘
+
+八、重复成功只下载一次的正式方案
+
+你当前已经做了“目录扫描存在即跳过”的补丁，但正式方案应升级为状态级去重：
+
+建议实现：
+1. 每个 source_path 对应一个 task_uid。
+2. task_store 内有字段 is_result_saved。
+3. 任意 attempt 成功后，先抢占保存资格：
+   acquire_save_slot(task_uid)
+4. 如果抢到：下载并保存，标记 is_result_saved = True。
+5. 如果没抢到：说明其他 attempt 已保存，当前记为 SKIPPED_DUPLICATE，不再下载。
+
+这样比扫描目录更稳，原因：
+- 不依赖文件系统延迟。
+- 不怕并发同时判断。
+- 不怕外部目录已有同名历史文件。
+- 性能更好。
+
+目录扫描可以作为兜底，但不能作为主判定。
+
+九、日志系统整改
+
+当前问题：
+1. 日志过多会拖慢 UI。
+2. 日志内容自由文本太多，不利于排查。
+3. 同时更新状态栏和日志框，耦合太强。
+
+整改要求：
+1. 增加文件日志，比如 logs/runtime.log。
+2. UI 日志只保留最近 2000 到 5000 行，超出自动裁剪。
+3. 日志分级：INFO / WARN / ERROR / DEBUG。
+4. 关键日志必须带上下文：
+   [task_uid] [source_name] [stage] [attempt=2] message
+5. 状态栏显示摘要，日志面板显示详细。
+6. UI 不要展示每一次轮询细节，只展示关键节点：
+   提交成功
+   进入队列
+   超时
+   自动重试
+   下载成功
+   跳过重复
+   最终失败
+
+十、UI 流畅性优化方案
+
+1. 文件树刷新
+- 不要每个 ai_done 都立即 reveal_path。
+- 改为批量节流刷新：每 500ms 合并处理一次新增路径。
+- 大批量任务完成时，最后统一刷新一次树。
+
+2. 日志面板
+- 限制长度。
+- 支持“仅错误”“仅关键节点”“全部日志”三级过滤。
+
+3. 进度区
+- 只显示核心数字，不要频繁长文本刷新。
+- 增加“执行次数”“跳过重复数”到鼠标悬浮提示或附加状态区。
+
+4. 按钮状态
+- 任务进行中时，禁用会破坏状态的一些按钮。
+- 支持“暂停后续提交”“停止轮询”“只重试失败项”等更细粒度控制。
+
+十一、网络与重试策略整改
+
+1. 统一错误分类
+建议定义异常：
+- NetworkError
+- ApiError
+- TimeoutError
+- UploadError
+- SubmitError
+- PollError
+- DownloadError
+- DuplicateSavedError
+
+2. 不同阶段不同重试策略
+- OSS 上传失败：短退避 2s / 4s / 8s
+- 提交失败：短退避 + 可切换模型
+- 轮询失败：临时网络错误继续轮询；明确失败则终止
+- 下载失败：3 次内重试
+
+3. 429 / 限流策略
+- 检测 429 后，任务进入 delayed retry，不要立刻高并发重打。
+- 全局节流器可临时降低提交并发。
+
+4. Session 管理
+- 全部 API 请求共用一个 http_client。
+- 不要在每个任务里反复创建 Session。
+
+十二、配置系统整改
+
+1. 增加配置 schema 与默认值。
+2. 配置保存前校验。
+3. 所有配置集中定义，不要在 UI 中散落 magic string。
+4. 新配置项建议：
+- submit_max_workers
+- poll_max_workers
+- download_max_workers
+- ui_log_max_lines
+- auto_refresh_tree_interval_ms
+- enable_file_log
+- runtime_snapshot_enabled
+- runtime_snapshot_interval_sec
+
+十三、运行时快照与恢复机制
+
+为了 300 任务稳定，强烈建议加入运行时快照。
+
+建议：
+1. 程序启动时创建 runtime_state.json。
+2. 每隔 5 到 10 秒保存一次任务快照。
+3. 快照内容：
+- 所有任务状态
+- 当前 attempt
+- 已保存结果
+- 失败原因
+- 配置摘要
+4. 程序异常退出后，下次启动提示：
+   检测到未完成任务，是否恢复？
+5. 恢复逻辑只恢复“未终态任务”，成功任务不重复保存。
+
+这是提高稳定性的关键项。
+
+十四、Excel 提取功能整改建议
+
+Excel 提取虽然与 AI 生图不是同一链路，但仍建议同步规范化。
+
+整改点：
+1. 独立到 excel_extractor.py。
+2. 提取流程也接入统一 event_bus。
+3. 文件保存规则独立。
+4. 大文件处理时增加取消能力。
+5. 严格区分“提取进度”和“AI任务进度”，不要复用同一套松散消息字段。
+
+十五、代码规范要求
+
+QWEN 执行时必须遵守：
+1. 不允许继续把大量新逻辑堆进 XiaoTuApp。
+2. 每次重构优先抽函数，再抽模块，再替换 UI 调用。
+3. 所有新函数必须有明确输入输出。
+4. 不允许在多个地方重复写同样的任务状态更新逻辑。
+5. 不允许直接在业务函数里操作 Tk 控件。
+6. 所有线程任务必须由 task_manager 统一调度。
+7. 所有保存路径、文件名逻辑必须走 file_naming.py。
+8. 所有配置读写必须走 config_service.py。
+
+十六、建议的重构执行顺序
+
+第一阶段：止血重构（最优先）
+目标：不大改 UI 的前提下，先把 300 任务最容易炸的地方稳住。
+任务：
+1. 引入 task_models.py + task_store.py。
+2. 将 _pending_task_queue、_failed_task_list、completed_count、failed_count、total_tasks 统一收口到 task_store。
+3. 引入 task_manager.py，把 start_ai_task / confirm_resubmit / 自动重试都接入 task_manager。
+4. 将重复下载逻辑改为“状态抢占保存资格”，目录扫描仅保底。
+5. 引入 ThreadPoolExecutor 并限制并发。
+6. UI 日志增加裁剪机制。
+7. 文件树 reveal/refresh 改成节流合并刷新。
+
+交付标准：
+- 功能行为基本不变。
+- 100 到 300 任务不会明显卡死。
+- 总数、剩余、失败、完成统计口径统一。
+
+第二阶段：结构重构
+目标：把单文件主逻辑拆开。
+任务：
+1. 拆 config_service、nano_client、oss_client、download_service、excel_extractor。
+2. XiaoTuApp 只保留 UI 控件、事件转发、事件消费。
+3. 所有业务逻辑从 UI 类移出。
+4. 清理重复的 log/_safe_log 函数定义和重复逻辑。
+
+交付标准：
+- 主窗口文件控制在 800 行以内。
+- AI 核心流程单独成模块。
+- 能清楚回答“某功能在哪一层”。
+
+第三阶段：稳定性增强
+目标：加入恢复、监控、报告。
+任务：
+1. 运行时快照。
+2. 崩溃恢复。
+3. 文件日志。
+4. 结构化运行报告：
+   success / failed / retried / duplicate_skipped / avg_submit_time / avg_poll_time
+5. 增加压力配置项。
+
+交付标准：
+- 程序异常退出后可恢复。
+- 有完整运行痕迹可排错。
+
+十七、建议的关键类设计草图
+
+TaskManager
+- submit_images(image_paths)
+- resubmit_failed()
+- resubmit_running()
+- stop_all()
+- get_summary()
+- restore_from_snapshot()
+
+TaskStore
+- add_task(task)
+- update_status(task_uid, status)
+- set_task_id(task_uid, task_id)
+- mark_result_saved(task_uid, save_path)
+- try_acquire_save_slot(task_uid) -> bool
+- record_retry(task_uid, reason)
+- get_summary()
+- dump_snapshot()
+
+AIPipeline
+- run_initial_attempt(task_uid)
+- run_retry_attempt(task_uid, reason)
+- prepare_payload(task)
+- submit(task)
+- poll(task)
+- finalize_success(task, result_url)
+- finalize_failure(task, error)
+
+DownloadService
+- download_bytes(url)
+- resolve_save_path(task)
+- save_result(task, content)
+- save_if_first_success(task, url)
+
+十八、数据结构建议
+
+TaskSummary:
+- submitted_total
+- execution_total
+- success_total
+- failed_total
+- running_total
+- pending_total
+- duplicate_skipped_total
+- saved_total
+- remaining_total
+
+AttemptRecord:
+- attempt_no
+- task_id
+- model
+- start_time
+- end_time
+- status
+- retry_reason
+- error_message
+
+十九、验证与压测要求
+
+QWEN 执行整改后，必须做以下验证：
+
+功能验证
+1. 单图正常提交、轮询、下载、保存。
+2. 多图批量提交 20、50、100。
+3. 自动超时重试成功。
+4. 手动重试成功。
+5. 原任务成功 + 重试任务也成功，只保存一次。
+6. 保存到原目录。
+7. 保存到新建文件夹。
+8. 自定义后缀生效。
+9. 中途追加新任务后统计正确。
+10. 失败任务统计正确。
+
+稳定性验证
+1. 300 个任务模拟提交。
+2. 日志面板长时间运行不明显卡顿。
+3. UI 操作不中断，不假死。
+4. 线程数量稳定，不无限上涨。
+5. 失败后能继续后续任务，不因单任务异常中断全局。
+
+恢复验证
+1. 运行中强制关闭程序。
+2. 重启程序后恢复未完成任务。
+3. 已保存结果不重复保存。
+
+二十、禁止事项
+
+1. 禁止继续把修复补丁堆回 ai_process 一个函数里。
+2. 禁止直接使用多个列表作为任务主状态源。
+3. 禁止把 UI 控件对象传进核心业务层。
+4. 禁止每个任务都直接创建独立永久线程。
+5. 禁止把“文件是否存在”作为唯一去重依据。
+6. 禁止继续扩大单文件体积。
+
+二十一、QWEN 实施时的具体落地策略
+
+建议 QWEN 按以下方式执行：
+
+第 1 步：建立新模块和数据类，但先不删老代码。
+第 2 步：先把统计与状态统一到 task_store。
+第 3 步：把下载保存逻辑迁到 download_service，并完成“仅一次保存资格”。
+第 4 步：把提交流程和轮询流程迁到 ai_pipeline。
+第 5 步：引入 task_manager 替换 UI 直接调用 ai_process。
+第 6 步：替换手动重试与自动重试入口。
+第 7 步：加入 executor 限流。
+第 8 步：加入日志裁剪与树刷新节流。
+第 9 步：加入 runtime snapshot。
+第 10 步：清理旧逻辑和重复函数。
+
+二十二、最小可落地版本（如果你想先做第一轮）
+如果本轮不追求一步到位，最少也必须做以下 8 项：
+1. task_store 统一任务状态。
+2. task_manager 统一调度。
+3. executor 限流。
+4. 去重下载改为保存资格抢占。
+5. UI 日志裁剪。
+6. 文件树刷新节流。
+7. config_service 统一配置。
+8. 运行日志写文件。
+
+这 8 项做完，稳定性会明显提升。
+
+二十三、最终交付要求
+QWEN 最终应交付：
+1. 新模块化代码结构。
+2. 保留现有主要功能。
+3. 可运行的 yum 主程序。
+4. 一份简短变更说明：列出拆分了哪些模块，解决了哪些稳定性问题。
+5. 一份验证清单结果。
+
+二十四、结论
+这个程序可以继续做，而且值得做，但不能再继续以单文件补丁方式增长。
+如果目标是稳定处理 300 个任务，真正必须做的是：
+- 统一任务状态
+- 统一调度并发
+- 统一下载去重
+- 统一日志和配置
+- 分层拆模块
+- 增加恢复机制
+
+只要按上面的顺序改，程序会从“能用但容易乱”变成“可维护、可扩展、批量稳定”。

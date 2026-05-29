@@ -13,235 +13,18 @@ from io import BytesIO
 from PIL import Image, ImageTk
 from pathlib import Path
 
-class OSSManager:
-    def __init__(self):
-        self.access_key_id = ""
-        self.access_key_secret = ""
-        self.bucket_name = ""
-        self.endpoint = ""
-        self.auth = None
-        self.bucket = None
-        self.oss_config_file = "oss_config.json"
-        self.load_config()
-    
-    def load_config(self):
-        if os.path.exists(self.oss_config_file):
-            try:
-                with open(self.oss_config_file, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-                    self.access_key_id = config.get("access_key_id", "")
-                    self.access_key_secret = config.get("access_key_secret", "")
-                    self.bucket_name = config.get("bucket_name", "")
-                    self.endpoint = config.get("endpoint", "")
-                return True
-            except:
-                pass
-        return False
-    
-    def save_config(self, access_key_id, access_key_secret, bucket_name, endpoint):
-        config = {
-            "access_key_id": access_key_id,
-            "access_key_secret": access_key_secret,
-            "bucket_name": bucket_name,
-            "endpoint": endpoint
-        }
-        with open(self.oss_config_file, 'w', encoding='utf-8') as f:
-            json.dump(config, f, ensure_ascii=False, indent=2)
-        self.access_key_id = access_key_id
-        self.access_key_secret = access_key_secret
-        self.bucket_name = bucket_name
-        self.endpoint = endpoint
-    
-    def initialize_oss(self):
-        try:
-            import oss2
-            self.auth = oss2.Auth(self.access_key_id, self.access_key_secret)
-            self.bucket = oss2.Bucket(self.auth, self.endpoint, self.bucket_name)
-            return True
-        except Exception as e:
-            print(f"[OSS] 初始化失败：{e}")
-            return False
-    
-    def upload_image(self, local_file_path, folder_name="AIphotos"):
-        try:
-            import oss2
-            
-            if not self.bucket:
-                if not self.initialize_oss():
-                    return None, "OSS 初始化失败"
-            
-            try:
-                folder_key = f"{folder_name}/"
-                self.bucket.put_object(folder_key, b'')
-            except Exception as e:
-                pass
-            
-            timestamp = int(time.time() * 1000)
-            _, ext = os.path.splitext(os.path.basename(local_file_path))
-            object_name = f"{timestamp}{ext}"
-            object_key = f"{folder_name}/{object_name}"
-            
-            with open(local_file_path, 'rb') as fileobj:
-                file_content = fileobj.read()
-            
-            ext = ext.lower()
-            content_types = {
-                '.jpg': 'image/jpeg',
-                '.jpeg': 'image/jpeg',
-                '.png': 'image/png',
-                '.gif': 'image/gif',
-                '.webp': 'image/webp',
-                '.bmp': 'image/bmp'
-            }
-            content_type = content_types.get(ext, 'application/octet-stream')
-            
-            headers = {'Content-Type': content_type}
-            result = self.bucket.put_object(object_key, file_content, headers=headers)
-            
-            if result.status == 200:
-                self.bucket.put_object_acl(object_key, oss2.OBJECT_ACL_PUBLIC_READ)
-                oss_domain = self.endpoint.replace("https://", "")
-                public_url = f"https://{self.bucket_name}.{oss_domain}/{object_key}"
-                return public_url, "上传成功"
-            else:
-                return None, f"上传失败，状态码：{result.status}"
-                
-        except Exception as e:
-            return None, f"上传失败：{str(e)}"
-
-
-class NanoAPIClient:
-    def __init__(self, api_key=None):
-        self.api_key = api_key
-        self.base_url = "https://api.lk888.ai"
-        self.headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
-        self.session = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(
-            pool_connections=10,
-            pool_maxsize=20,
-            max_retries=0,
-            pool_block=False
-        )
-        self.session.mount('http://', adapter)
-        self.session.mount('https://', adapter)
-    
-    def _request(self, method, endpoint, **kwargs):
-        url = f"{self.base_url}{endpoint}"
-        max_retries = 2
-        retry_delay = 1
-        
-        timeout_config = {
-            '/v1/media/generate': (10, 90),
-            '/v1/media/status': (5, 30),
-        }
-        
-        timeout = (10, 60)
-        for path_prefix, t in timeout_config.items():
-            if endpoint.startswith(path_prefix):
-                timeout = t
-                break
-        
-        for attempt in range(max_retries):
-            try:
-                response = self.session.request(
-                    method, 
-                    url, 
-                    headers=self.headers, 
-                    timeout=timeout,
-                    **kwargs
-                )
-                
-                if response.status_code >= 400:
-                    error_msg = f"HTTP {response.status_code}: {response.text[:500]}"
-                    if response.status_code == 429 and attempt < max_retries - 1:
-                        wait_time = retry_delay * (attempt + 1)
-                        time.sleep(wait_time)
-                        continue
-                    raise Exception(error_msg)
-                
-                content_bytes = response.content
-                text = content_bytes.decode('utf-8')
-                json_data = json.loads(text)
-                
-                if isinstance(json_data, dict):
-                    code = json_data.get("code")
-                    if code and code != 200:
-                        error_msg = json_data.get("msg") or json_data.get("message") or "未知错误"
-                        error_data = json_data.get("data", {})
-                        if isinstance(error_data, dict):
-                            detail = error_data.get("详情") or error_data.get("detail") or error_data.get("error")
-                            if detail:
-                                error_msg = f"{error_msg}: {detail}"
-                        raise Exception(f"API 错误 (code={code}): {error_msg}")
-                
-                return json_data
-                
-            except requests.exceptions.ConnectionError as e:
-                error_detail = str(e)
-                if "10054" in error_detail or "ConnectionResetError" in error_detail:
-                    if attempt < max_retries - 1:
-                        wait_time = retry_delay * (attempt + 1)
-                        time.sleep(wait_time)
-                        continue
-                    else:
-                        raise Exception(f"网络连接失败：服务器强制断开连接。请检查网络连接或稍后重试。(已重试{max_retries}次)")
-                else:
-                    raise Exception(f"网络连接错误：{error_detail}")
-                    
-            except requests.exceptions.Timeout as e:
-                if attempt < max_retries - 1:
-                    wait_time = retry_delay * (attempt + 1)
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    raise Exception(f"请求超时：服务器响应超时。(已重试{max_retries}次)")
-                    
-            except requests.exceptions.RequestException as e:
-                raise Exception(f"网络请求失败：{e}")
-            except json.JSONDecodeError as e:
-                raise Exception(f"响应数据格式错误：无法解析服务器返回的数据")
-            except Exception as e:
-                raise
-    
-    def generate_media(self, prompt, images=None, aspect_ratio="1:1", image_size="2K", thinking_level=None, quality="auto", count=1, model=None):
-        model_name = model or "gemini-3.1-flash-image-preview"
-        
-        if model_name in ["gpt-image-1.5-all", "gpt-image-2-all", "gpt-image-2"]:
-            data = {
-                "background": "opaque",
-                "model": model_name,
-                "n": count,
-                "prompt": prompt,
-                "quality": quality,
-                "size": aspect_ratio
-            }
-            if images and len(images) > 0:
-                data["images"] = images
-        else:
-            data = {
-                "model": model_name,
-                "prompt": prompt,
-                "count": count,
-                "params": {
-                    "aspectRatio": aspect_ratio,
-                    "imageSize": image_size
-                }
-            }
-            
-            if thinking_level and model_name != "gemini-3-pro-image-preview":
-                data["params"]["thinkingLevel"] = thinking_level
-            
-            if images and len(images) > 0:
-                data["params"]["images"] = images
-        
-        return self._request("POST", "/v1/media/generate", json=data)
-    
-    def get_task_status(self, task_id):
-        return self._request("GET", "/v1/media/status", params={"task_id": task_id})
-
+from task_models import ImageTask, TaskStatus, AttemptRecord, RetryReason
+from task_store import TaskStore
+from download_service import DownloadService
+from task_manager import TaskManager
+from config_service import ConfigService
+from nano_client import NanoAPIClient
+from oss_client import OSSClient
+from file_naming import FileNamingService
+from ai_pipeline import AIPipeline
+from excel_extractor import ExcelExtractor
+from logger import AppLogger
+from runtime_state import RuntimeState
 
 class XiaoTuApp:
     def __init__(self, root):
@@ -311,10 +94,36 @@ class XiaoTuApp:
         self.pinned_models = []
         self.reference_image_paths = []
         
-        self.oss_manager = OSSManager()
-        
         self.config_file = "config.json"
         self.load_config()
+        
+        self.config_service = ConfigService()
+        self.config_service.set_config_file(self.config_file)
+        self.config_service.load_config()
+        self.config_service.load_oss_config()
+        
+        self.oss_client = OSSClient()
+        self.oss_client.initialize(self.config_service.get_oss_config_for_init())
+        self.file_naming = FileNamingService()
+        self.excel_extractor = ExcelExtractor()
+        
+        self.app_logger = AppLogger()
+        self.app_logger.set_ui_callback(self._safe_log)
+        
+        self.task_store = TaskStore()
+        self.download_service = DownloadService(self.task_store, self.file_naming)
+        self.task_manager = TaskManager(
+            task_store=self.task_store,
+            download_service=self.download_service,
+            file_naming_service=self.file_naming,
+            nano_client_factory=lambda: NanoAPIClient(api_key=self.yumai_api_key.get().strip()),
+            oss_client=self.oss_client,
+            log_callback=self.app_logger.log,
+            notify_callback=self._notify_ui_from_task_manager,
+        )
+        self.task_manager.set_config_getter(self._get_ai_configs)
+        self.task_manager.set_llm_fn(self._call_llm_for_prompt)
+        self.task_manager.start_runtime_snapshot(interval_sec=10)
         
         self.current_page = 0
         self.items_per_page = 50
@@ -322,6 +131,8 @@ class XiaoTuApp:
         self.selected_paths = set()
         
         self.msg_queue = queue.Queue()
+        self._tree_refresh_timer = None
+        self._max_log_lines = 3000
         
         self.setup_styles()
         self.create_widgets()
@@ -460,7 +271,82 @@ class XiaoTuApp:
         """主线程安全的日志更新"""
         self._update_status(f"📢 {msg}", is_error)
         self.log_text.insert("end", f"{msg}\n")
+        
+        current_lines = int(self.log_text.index('end-1c').split('.')[0])
+        if current_lines > self._max_log_lines:
+            delete_to = f"{current_lines - self._max_log_lines + 500}.0"
+            self.log_text.delete("1.0", delete_to)
+        
         self.log_text.see("end")
+
+    def _notify_ui_from_task_manager(self):
+        summary = self.task_store.get_summary()
+        self.msg_queue.put({
+            "type": "progress",
+            "percent": ((summary["success_total"] + summary["failed_total"]) / max(summary["submitted_total"], 1)) * 100,
+            "status": f"AI 优化中: ✅{summary['success_total']} | 🔄{summary['running_total']} | ❌{summary['failed_total']} | 剩余:{summary['remaining_total']}/{summary['submitted_total']}",
+            "completed": summary["success_total"],
+            "total": summary["submitted_total"],
+            "failed": summary["failed_total"],
+            "pending": summary["running_total"],
+        })
+        if summary["remaining_total"] <= 0 and summary["submitted_total"] > 0:
+            self.msg_queue.put({"type": "all_tasks_done"})
+
+    def _get_ai_configs(self):
+        role_type = self.ai_role_type.get()
+        is_reference_mode = (role_type == "参考图生图")
+        is_llm_mode = (role_type == "LLM 大模型")
+        return {
+            "prompt": self.ai_role.get(),
+            "model": self.ai_model.get(),
+            "images_list": [],
+            "timeout_seconds": self.ai_timeout_minutes.get() * 60,
+            "save_suffix": self.file_name_suffix.get(),
+            "save_location_mode": self.save_location_mode.get(),
+            "save_folder_name": self.save_folder_name.get(),
+            "aspect_ratio": self.nano_aspect_ratio.get() or "1:1",
+            "image_size": self.nano_image_size.get() or "2K",
+            "thinking_level": self.nano_thinking_level.get() or None,
+            "quality": self.gpt_quality.get() or "auto",
+            "max_retries": self.ai_retry_count.get(),
+            "max_poll_retries": 200,
+            "is_reference_mode": is_reference_mode,
+            "reference_image_paths": list(self.reference_image_paths) if is_reference_mode else [],
+            "is_llm_mode": is_llm_mode,
+            "llm_api_key": self.llm_api_key.get().strip() if is_llm_mode else "",
+            "llm_call_fn": self._call_llm_for_prompt if is_llm_mode else None,
+            "auto_switch_model": self.auto_switch_model.get(),
+            "fallback_models": list(self.fallback_models) if hasattr(self, 'fallback_models') else [],
+        }
+
+    def _on_task_event(self, event):
+        if event["type"] == "progress_update":
+            summary = event["summary"]
+            self.msg_queue.put({
+                "type": "progress",
+                "percent": ((summary["success_total"] + summary["failed_total"]) / max(summary["submitted_total"], 1)) * 100,
+                "status": f"AI 优化中: ✅{summary['success_total']} | 🔄{summary['running_total']} | ❌{summary['failed_total']} | 剩余:{summary['remaining_total']}/{summary['submitted_total']}",
+                "completed": summary["success_total"],
+                "total": summary["submitted_total"],
+                "failed": summary["failed_total"],
+                "pending": summary["running_total"],
+            })
+            if summary["remaining_total"] <= 0 and summary["submitted_total"] > 0:
+                self.msg_queue.put({"type": "all_tasks_done"})
+        elif event["type"] == "tree_refresh":
+            self.newly_added_paths.update(event["newly_added_paths"])
+            self._schedule_tree_refresh()
+
+    def _schedule_tree_refresh(self):
+        if self._tree_refresh_timer:
+            self.root.after_cancel(self._tree_refresh_timer)
+        self._tree_refresh_timer = self.root.after(500, self._do_tree_refresh)
+
+    def _do_tree_refresh(self):
+        if self.newly_added_paths:
+            self.refresh_and_reveal_all()
+        self._tree_refresh_timer = None
 
     def check_queue(self):
         """每100毫秒检查一次队列，集中处理UI更新"""
@@ -511,6 +397,15 @@ class XiaoTuApp:
                 elif m_type == "ai_reset":
                     self.ai_run_btn.config(state="normal", text="提交任务")
                     self._pending_task_queue = []
+                elif m_type == "all_tasks_done":
+                    self.ai_run_btn.config(state="normal", text="提交任务")
+                    self._safe_log("✅ 任务全部完成！")
+                    summary = self.task_store.get_summary()
+                    self._safe_log(f"📊 统计: 成功 {summary['success_total']} | 失败 {summary['failed_total']} | 跳过重复 {summary['duplicate_skipped_total']}")
+                    if self.newly_added_paths:
+                        self.root.after(500, self.refresh_and_reveal_all)
+                    else:
+                        self.root.after(500, lambda: self.refresh_tree(reset_page=True))
                     
         except queue.Empty:
             pass
@@ -763,7 +658,10 @@ class XiaoTuApp:
         self.ai_run_btn.pack(side="left", expand=True, fill="x", padx=(0, 5))
         
         self.ai_resubmit_btn = self.create_rounded_button(ai_btn_frame, "🔄 重新提交", self.confirm_resubmit, bg="#E74C3C", fg="white", width=btn_w)
-        self.ai_resubmit_btn.pack(side="left", expand=True, fill="x")
+        self.ai_resubmit_btn.pack(side="left", expand=True, fill="x", padx=(0, 5))
+
+        self.ai_restore_btn = self.create_rounded_button(ai_btn_frame, "💾 恢复任务", self.confirm_restore, bg="#27AE60", fg="white", width=btn_w)
+        self.ai_restore_btn.pack(side="left", expand=True, fill="x")
 
         # 表格提取图片功能面板
         self.excel_extract_panel = tk.Frame(inner_left, bg="#f5f5f5")
@@ -1733,31 +1631,71 @@ class XiaoTuApp:
         self._update_status("正在初始化...")
         self.log("表格提取任务已启动...")
         
-        threading.Thread(target=self.process, args=(path, sheet, col, mode), daemon=True).start()
+        def on_progress(current, total, status):
+            self.msg_queue.put({"type": "progress", "percent": (current / total) * 100, "status": status})
+        
+        def on_log(message, is_error):
+            self.msg_queue.put({"type": "log", "content": message, "is_error": is_error})
+        
+        def on_done():
+            self.msg_queue.put({"type": "done"})
+        
+        def on_error(error):
+            self.msg_queue.put({"type": "error", "content": error})
+        
+        threading.Thread(
+            target=self.excel_extractor.extract_images,
+            args=(path, sheet, col, mode),
+            kwargs={
+                "progress_callback": on_progress,
+                "log_callback": on_log,
+                "done_callback": on_done,
+                "error_callback": on_error,
+            },
+            daemon=True
+        ).start()
 
     def confirm_resubmit(self):
-        pending_count = 0
-        failed_count = 0
+        summary = self.task_store.get_summary()
+        failed_count = summary["failed_total"]
+        running_count = summary["running_total"]
         
-        if hasattr(self, '_pending_task_queue') and self._pending_task_queue:
-            pending_count = len(self._pending_task_queue)
-        
-        if hasattr(self, '_failed_task_list') and self._failed_task_list:
-            failed_count = len(self._failed_task_list)
-        
-        if pending_count == 0 and failed_count == 0:
+        if failed_count == 0 and running_count == 0:
             self.log("⚠️ 没有正在处理或失败的任务")
             return
         
         msg = f"当前任务状态：\n\n"
-        msg += f"🔄 进行中：{pending_count} 个\n"
+        msg += f"🔄 进行中：{running_count} 个\n"
         msg += f"❌ 已失败：{failed_count} 个\n"
-        msg += f"\n共 {pending_count + failed_count} 个任务将重新提交。\n\n确定要继续吗？"
+        msg += f"\n确定要重新提交失败和正在运行的任务吗？"
         
         result = messagebox.askyesno("确认重新提交", msg)
         if result:
             self.log("🔄 用户触发重新提交...")
-            self._resubmit_pending_tasks()
+            self.task_manager.resubmit_failed_tasks()
+
+    def confirm_restore(self):
+        snapshot = self.task_manager._runtime_state.load_snapshot()
+        if not snapshot:
+            messagebox.showinfo("提示", "没有找到可恢复的运行时快照")
+            return
+
+        unfinished = self.task_manager._runtime_state.get_unfinished_tasks_from_snapshot()
+        if not unfinished:
+            messagebox.showinfo("提示", "快照中没有未完成任务")
+            return
+
+        msg = f"发现 {len(unfinished)} 个未完成任务：\n\n"
+        for task_data in unfinished[:5]:
+            msg += f"• {task_data.get('source_name', 'unknown')} (状态: {task_data.get('status', 'unknown')})\n"
+        if len(unfinished) > 5:
+            msg += f"... 还有 {len(unfinished) - 5} 个\n"
+        msg += "\n确定要恢复这些任务吗？"
+
+        result = messagebox.askyesno("确认恢复任务", msg)
+        if result:
+            self.log(" 用户触发恢复未完成任务...")
+            self.task_manager.restore_unfinished_tasks(snapshot)
 
     def _resubmit_pending_tasks(self):
         """重新提交所有处理中和失败的任务"""
@@ -2016,7 +1954,7 @@ class XiaoTuApp:
         self._update_status(f"🚀 准备优化 {len(image_paths)} 张图片...")
         self._update_task_progress(total=len(image_paths))
         
-        threading.Thread(target=self.ai_process, args=(image_paths, yumai_key), daemon=True).start()
+        self.task_manager.submit_tasks(image_paths)
 
     def _prepare_image(self, img_path):
         img = Image.open(img_path)
@@ -2044,441 +1982,6 @@ class XiaoTuApp:
         img.save(buffered, format="JPEG", quality=85, optimize=True)
         encoded = base64.b64encode(buffered.getvalue()).decode("utf-8")
         return encoded, f"data:image/jpeg;base64,{encoded}", w, h
-
-    def ai_process(self, image_paths, api_key):
-        total = len(image_paths)
-        role_desc = self.ai_role.get()
-        role_type = self.ai_role_type.get()
-        
-        if not role_desc or not role_desc.strip():
-            self.msg_queue.put({"type": "error", "content": "请先在 AI 角色设置中输入提示词"})
-            self.msg_queue.put({"type": "ai_reset"})
-            return
-        
-        is_llm_mode = (role_type == "LLM 大模型")
-        is_reference_mode = (role_type == "参考图生图")
-        
-        aspect_ratio = self.nano_aspect_ratio.get() or "1:1"
-        image_size = self.nano_image_size.get() or "2K"
-        thinking_level = self.nano_thinking_level.get() or None
-        quality = self.gpt_quality.get() or "auto"
-        max_retries = self.retry_count.get()
-        
-        completed_count = 0
-        failed_count = 0
-        total_tasks = total  # 动态总任务数，包含重试和新提交
-        lock = threading.Lock()
-        log_lock = threading.Lock()
-        
-        task_queue = []
-        task_queue_lock = threading.Lock()
-
-        def safe_log(msg):
-            """线程安全的日志输出，保证顺序"""
-            with log_lock:
-                self.log(msg)
-
-        def upload_and_submit(img_path, index):
-            nonlocal completed_count, failed_count, total_tasks
-            
-            safe_log(f"[{index}/{total_tasks}] 开始提交任务: {os.path.basename(img_path)}")
-            
-            try:
-                current_prompt = role_desc
-                if is_llm_mode:
-                    safe_log(f"[{index}/{total}] LLM 正在分析图片...")
-                    try:
-                        llm_prompt = self._call_llm_for_prompt(img_path, api_key)
-                        if llm_prompt:
-                            current_prompt = llm_prompt
-                            safe_log(f"[{index}/{total}] LLM 生成提示词成功")
-                        else:
-                            safe_log(f"[{index}/{total}] LLM 未返回有效提示词，使用默认提示词")
-                    except Exception as e:
-                        safe_log(f"[{index}/{total}] LLM 调用失败，使用默认提示词: {e}")
-                
-                max_upload_retries = 3
-                
-                if is_reference_mode:
-                    images_list = []
-                    safe_log(f"[{index}/{total}] 上传 {len(self.reference_image_paths)} 张参考图到OSS...")
-                    for i, ref_path in enumerate(self.reference_image_paths, 1):
-                        ref_oss_url = None
-                        ref_oss_msg = ""
-                        ref_upload_retry = 0
-                        while ref_upload_retry < max_upload_retries:
-                            ref_oss_url, ref_oss_msg = self.oss_manager.upload_image(ref_path)
-                            if ref_oss_url:
-                                break
-                            ref_upload_retry += 1
-                            if ref_upload_retry < max_upload_retries:
-                                threading.Event().wait(2)
-                        
-                        if not ref_oss_url:
-                            raise Exception(f"参考图 {i} 上传失败: {ref_oss_msg}")
-                        
-                        images_list.append(ref_oss_url)
-                        safe_log(f"[{index}/{total}] 参考图 {i} 上传成功: {os.path.basename(ref_path)}")
-                    
-                    safe_log(f"[{index}/{total}] 上传选中图片到OSS...")
-                    img_oss_url = None
-                    img_oss_msg = ""
-                    img_upload_retry = 0
-                    while img_upload_retry < max_upload_retries:
-                        img_oss_url, img_oss_msg = self.oss_manager.upload_image(img_path)
-                        if img_oss_url:
-                            break
-                        img_upload_retry += 1
-                        if img_upload_retry < max_upload_retries:
-                            threading.Event().wait(2)
-                    
-                    if not img_oss_url:
-                        raise Exception(f"选中图片上传失败: {img_oss_msg}")
-                    
-                    images_list.append(img_oss_url)
-                    safe_log(f"[{index}/{total}] 共 {len(images_list)} 张图片上传成功，提交生图任务...")
-                else:
-                    safe_log(f"[{index}/{total}] 上传图片到OSS...")
-                    
-                    upload_retry = 0
-                    oss_url = None
-                    oss_msg = ""
-                    
-                    while upload_retry < max_upload_retries:
-                        oss_url, oss_msg = self.oss_manager.upload_image(img_path)
-                        if oss_url:
-                            break
-                        upload_retry += 1
-                        if upload_retry < max_upload_retries:
-                            threading.Event().wait(2)
-                    
-                    if not oss_url:
-                        raise Exception(f"OSS 上传失败: {oss_msg}")
-                    
-                    images_list = [oss_url]
-                    safe_log(f"[{index}/{total}] 图片上传成功，提交生图任务...")
-                
-                nano_client = NanoAPIClient(api_key=api_key)
-                
-                current_model = self.ai_model.get()
-                max_submit_retries = self.ai_retry_count.get()
-                submit_retry = 0
-                resp_data = None
-                
-                models_to_try = [current_model]
-                if self.auto_switch_model.get() and self.fallback_models:
-                    models_to_try.extend([m for m in self.fallback_models if m != current_model])
-                
-                model_index = 0
-                while submit_retry < max_submit_retries:
-                    try:
-                        model_to_use = models_to_try[model_index % len(models_to_try)]
-                        if model_to_use != current_model:
-                            safe_log(f"[{index}/{total}] 切换到备用模型: {model_to_use}")
-                        
-                        safe_log(f"[{index}/{total}] 正在提交生图任务（模型: {model_to_use}）...")
-                        resp_data = nano_client.generate_media(
-                            prompt=current_prompt,
-                            images=images_list,
-                            aspect_ratio=aspect_ratio,
-                            image_size=image_size,
-                            thinking_level=thinking_level,
-                            quality=quality,
-                            count=1,
-                            model=model_to_use
-                        )
-                        safe_log(f"[{index}/{total}] 生图任务提交成功")
-                        safe_log(f"[{index}/{total}] API响应: {resp_data}")
-                        break
-                    except Exception as e:
-                        submit_retry += 1
-                        if submit_retry < max_submit_retries:
-                            if self.auto_switch_model.get() and self.fallback_models:
-                                model_index += 1
-                                if model_index < len(models_to_try):
-                                    safe_log(f"[{index}/{total}] 任务提交失败，尝试切换模型... ({submit_retry}/{max_submit_retries})")
-                                else:
-                                    safe_log(f"[{index}/{total}] 所有备用模型已尝试，继续重试... ({submit_retry}/{max_submit_retries})")
-                            else:
-                                safe_log(f"[{index}/{total}] 任务提交失败，重试中... ({submit_retry}/{max_submit_retries})")
-                            threading.Event().wait(2)
-                        else:
-                            raise Exception(f"任务提交失败: {e}")
-                
-                data = resp_data.get("data", {}) if resp_data else {}
-                
-                task_id = None
-                result_url = None
-                
-                if isinstance(data, list) and len(data) > 0:
-                    first_item = data[0]
-                    if isinstance(first_item, dict):
-                        result_url = first_item.get("url") or first_item.get("b64_json")
-                        if result_url:
-                            safe_log(f"[{index}/{total}] 生图任务直接返回结果")
-                
-                if not task_id and not result_url and isinstance(data, dict):
-                    task_ids = (
-                        data.get("task_ids") or 
-                        data.get("任务ids") or 
-                        data.get("taskIds") or 
-                        []
-                    )
-                    if task_ids:
-                        task_id = task_ids[0] if isinstance(task_ids, list) else task_ids
-                    else:
-                        task_id = data.get("task_id") or data.get("taskId") or data.get("任务id")
-                
-                if not task_id and not result_url:
-                    task_id = resp_data.get("task_id") or resp_data.get("taskId") or resp_data.get("任务id")
-                
-                if not task_id and not result_url:
-                    safe_log(f"[{index}/{total}] 完整响应: {resp_data}")
-                    raise Exception(f"任务提交失败: 未获取到task_id或结果")
-                
-                if result_url:
-                    safe_log(f"[{index}/{total_tasks}] 生图完成，正在下载图片...")
-                    self._download_and_save_ai_image(img_path, result_url)
-                    
-                    # 从待处理队列中移除已完成的任务
-                    if hasattr(self, '_pending_task_queue'):
-                        self._pending_task_queue = [t for t in self._pending_task_queue if t["index"] != index]
-                    
-                    with lock:
-                        completed_count += 1
-                        pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                        self._update_progress(completed_count, failed_count, total_tasks, pending_count)
-                else:
-                    safe_log(f"[{index}/{total_tasks}] 任务ID: {task_id}，已加入队列")
-                    
-                    with task_queue_lock:
-                        task_queue.append({
-                            "index": index,
-                            "img_path": img_path,
-                            "task_id": task_id,
-                            "nano_client": nano_client,
-                            "status": "pending",
-                            "prompt": current_prompt,
-                            "images_list": images_list,
-                            "aspect_ratio": aspect_ratio,
-                            "image_size": image_size,
-                            "thinking_level": thinking_level,
-                            "quality": quality,
-                            "model": model_to_use
-                        })
-                
-            except Exception as e:
-                with lock:
-                    failed_count += 1
-                    pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                    self._update_progress(completed_count, failed_count, total, pending_count)
-                safe_log(f"提交失败: {os.path.basename(img_path)} - {e}")
-                self.msg_queue.put({"type": "ai_failed", "path": img_path, "error": str(e)})
-                # 记录失败任务供重新提交
-                if hasattr(self, '_failed_task_list'):
-                    self._failed_task_list.append({
-                        "index": index,
-                        "img_path": img_path,
-                        "prompt": current_prompt if 'current_prompt' in locals() else "",
-                        "images_list": images_list if 'images_list' in locals() else [],
-                        "aspect_ratio": aspect_ratio if 'aspect_ratio' in locals() else "1:1",
-                        "image_size": image_size if 'image_size' in locals() else "2K",
-                        "thinking_level": thinking_level if 'thinking_level' in locals() else None,
-                        "quality": quality if 'quality' in locals() else "auto",
-                        "model": model_to_use if 'model_to_use' in locals() else self.ai_model.get()
-                    })
-
-        def poll_and_download(task_info):
-            nonlocal completed_count, failed_count, total_tasks
-            
-            index = task_info["index"]
-            img_path = task_info["img_path"]
-            task_id = task_info["task_id"]
-            nano_client = task_info["nano_client"]
-            
-            # 用于超时重试的信息
-            current_prompt = task_info.get("prompt", "")
-            images_list = task_info.get("images_list", [])
-            aspect_ratio = task_info.get("aspect_ratio", "1:1")
-            image_size = task_info.get("image_size", "2K")
-            thinking_level = task_info.get("thinking_level")
-            quality = task_info.get("quality", "auto")
-            current_model = task_info.get("model", self.ai_model.get())
-            
-            timeout_minutes = self.ai_timeout_minutes.get()
-            max_timeout_seconds = timeout_minutes * 60
-            max_resubmit_retries = self.ai_retry_count.get()
-            resubmit_retry = 0
-            
-            safe_log(f"[{index}/{total_tasks}] 开始轮询任务: {task_id} (超时: {timeout_minutes}分钟)")
-            
-            while resubmit_retry <= max_resubmit_retries:
-                try:
-                    max_poll_retries = int(max_timeout_seconds / 3)
-                    poll_retries = 0
-                    result_url = ""
-                    start_time = time.time()
-                    
-                    while poll_retries < max_poll_retries:
-                        elapsed = time.time() - start_time
-                        if elapsed > max_timeout_seconds:
-                            raise Exception(f"任务超时({timeout_minutes}分钟)")
-                        
-                        try:
-                            status_data = nano_client.get_task_status(task_id)
-                            state = status_data.get("state", "")
-                            is_final = status_data.get("is_final", False)
-                            
-                            if is_final:
-                                if state == "success":
-                                    result_url = status_data.get("result_url", "")
-                                    break
-                                elif state == "failed":
-                                    error_msg = status_data.get("error", "未知错误")
-                                    raise Exception(f"任务失败: {error_msg}")
-                        except Exception as e:
-                            if "任务失败" in str(e) or "任务提交失败" in str(e) or "任务超时" in str(e):
-                                raise
-                            
-                        threading.Event().wait(3)
-                        poll_retries += 1
-                    
-                    if result_url:
-                        safe_log(f"[{index}/{total_tasks}] 生图完成，正在下载图片...")
-                        self._download_and_save_ai_image(img_path, result_url)
-                        
-                        # 从待处理队列中移除已完成的任务
-                        if hasattr(self, '_pending_task_queue'):
-                            self._pending_task_queue = [t for t in self._pending_task_queue if t["index"] != index]
-                        # 从失败列表中移除（如果存在）
-                        if hasattr(self, '_failed_task_list'):
-                            self._failed_task_list = [t for t in self._failed_task_list if t["index"] != index]
-                        
-                        with lock:
-                            completed_count += 1
-                            pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                            self._update_progress(completed_count, failed_count, total_tasks, pending_count)
-                        return
-                    else:
-                        raise Exception("任务超时或未返回结果")
-                    
-                except Exception as e:
-                    error_str = str(e)
-                    if resubmit_retry < max_resubmit_retries:
-                        resubmit_retry += 1
-                        with lock:
-                            total_tasks += 1
-                        safe_log(f"[{index}/{total_tasks}] {error_str}，正在重新提交任务... ({resubmit_retry}/{max_resubmit_retries})")
-                        
-                        try:
-                            resp_data = nano_client.generate_media(
-                                prompt=current_prompt,
-                                images=images_list,
-                                aspect_ratio=aspect_ratio,
-                                image_size=image_size,
-                                thinking_level=thinking_level,
-                                quality=quality,
-                                count=1,
-                                model=current_model
-                            )
-                            
-                            data = resp_data.get("data", {}) if resp_data else {}
-                            new_task_id = None
-                            
-                            if isinstance(data, list) and len(data) > 0:
-                                first_item = data[0]
-                                if isinstance(first_item, dict):
-                                    result_url = first_item.get("url") or first_item.get("b64_json")
-                                    if result_url:
-                                        safe_log(f"[{index}/{total_tasks}] 重新提交后直接返回结果")
-                                        self._download_and_save_ai_image(img_path, result_url)
-                                        with lock:
-                                            completed_count += 1
-                                            pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                                            self._update_progress(completed_count, failed_count, total_tasks, pending_count)
-                                        return
-                            
-                            if isinstance(data, dict):
-                                task_ids = data.get("task_ids") or data.get("任务ids") or data.get("taskIds") or []
-                                if task_ids:
-                                    new_task_id = task_ids[0] if isinstance(task_ids, list) else task_ids
-                                else:
-                                    new_task_id = data.get("task_id") or data.get("taskId") or data.get("任务id")
-                            
-                            if not new_task_id:
-                                new_task_id = resp_data.get("task_id") or resp_data.get("taskId") or resp_data.get("任务id")
-                            
-                            if new_task_id:
-                                task_id = new_task_id
-                                safe_log(f"[{index}/{total_tasks}] 重新提交成功，新任务ID: {task_id}")
-                                continue
-                            else:
-                                raise Exception("重新提交未返回task_id")
-                                
-                        except Exception as submit_err:
-                            raise Exception(f"重新提交失败: {submit_err}")
-                    else:
-                        with lock:
-                            failed_count += 1
-                            pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                            self._update_progress(completed_count, failed_count, total_tasks, pending_count)
-                        safe_log(f"任务失败: {os.path.basename(img_path)} - {error_str}")
-                        self.msg_queue.put({"type": "ai_failed", "path": img_path, "error": error_str})
-                        # 记录失败任务供重新提交
-                        if hasattr(self, '_failed_task_list'):
-                            self._failed_task_list.append({
-                                "index": index,
-                                "img_path": img_path,
-                                "prompt": current_prompt,
-                                "images_list": images_list,
-                                "aspect_ratio": aspect_ratio,
-                                "image_size": image_size,
-                                "thinking_level": thinking_level,
-                                "quality": quality,
-                                "model": current_model
-                            })
-                        return
-
-        try:
-            self.log(f"📋 开始批量提交 {total} 个任务...")
-            
-            for i, img_path in enumerate(image_paths, 1):
-                upload_and_submit(img_path, i)
-            
-            self.log(f"✅ 所有任务已提交，共 {len(task_queue)} 个任务在队列中")
-            
-            # 保存任务队列供重新提交使用
-            self._pending_task_queue = list(task_queue)
-            
-            self.log(f"🔄 开始轮询任务状态...")
-            
-            poll_threads = []
-            for task_info in task_queue:
-                t = threading.Thread(target=poll_and_download, args=(task_info,), daemon=True)
-                poll_threads.append(t)
-                t.start()
-            
-            for t in poll_threads:
-                t.join()
-
-            # 最终统计
-            with lock:
-                final_pending = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                final_failed = len(self._failed_task_list) if hasattr(self, '_failed_task_list') else 0
-                final_remaining = final_pending + final_failed
-            
-            if final_remaining > 0:
-                self.log(f"⚠️ 仍有 {final_remaining} 个任务未完成（进行中: {final_pending}, 已失败: {final_failed}）")
-                self.log(f"📊 本次统计 - 成功: {completed_count}, 失败: {failed_count}, 未完成: {final_remaining}")
-            else:
-                self.log(f"🎉 所有 AI 优化任务已完成 - 成功: {completed_count}, 失败: {failed_count}")
-            
-            self.msg_queue.put({"type": "done"})
-            
-        except Exception as e:
-            self.msg_queue.put({"type": "error", "content": str(e)})
-        finally:
-            self.msg_queue.put({"type": "ai_reset"})
 
     def _call_llm_for_prompt(self, img_path, api_key):
         """调用LLM分析图片并生成优化提示词"""
@@ -3033,10 +2536,11 @@ class XiaoTuApp:
         form_frame.pack(fill="both", expand=True, pady=5)
         form_frame.columnconfigure(1, weight=1)
 
-        oss_key_id_var = tk.StringVar(value=self.oss_manager.access_key_id)
-        oss_key_secret_var = tk.StringVar(value=self.oss_manager.access_key_secret)
-        oss_bucket_var = tk.StringVar(value=self.oss_manager.bucket_name)
-        oss_endpoint_var = tk.StringVar(value=self.oss_manager.endpoint)
+        oss_config = self.config_service.get_oss_config()
+        oss_key_id_var = tk.StringVar(value=oss_config.get("access_key_id", ""))
+        oss_key_secret_var = tk.StringVar(value=oss_config.get("access_key_secret", ""))
+        oss_bucket_var = tk.StringVar(value=oss_config.get("bucket_name", ""))
+        oss_endpoint_var = tk.StringVar(value=oss_config.get("endpoint", ""))
 
         def create_oss_entry(parent, label, var, show=False):
             row = tk.Frame(parent, bg="#f5f5f5")
@@ -3065,7 +2569,8 @@ class XiaoTuApp:
                 messagebox.showwarning("警告", "请填写所有 OSS 配置项")
                 return
             
-            self.oss_manager.save_config(access_key_id, access_key_secret, bucket_name, endpoint)
+            self.config_service.save_oss_config(access_key_id, access_key_secret, bucket_name, endpoint)
+            self.oss_client.initialize(self.config_service.get_oss_config_for_init())
             self._update_status("OSS 配置已保存")
 
         btn_frame = tk.Frame(form_frame, bg="#f5f5f5")
@@ -3120,126 +2625,6 @@ class XiaoTuApp:
                 self._update_status(f"❌ 打开失败: {e}", is_error=True)
         else:
             self._update_status("⚠️ 没有可打开的目录")
-
-    def start_task(self):
-        path = self.source_path.get()
-        sheet = self.selected_sheet.get()
-        col = self.id_column.get()
-        mode = self.save_mode.get()
-
-        if not path:
-            messagebox.showwarning("提示", "请先选择数据源")
-            return
-        
-        if os.path.isdir(path):
-            self._update_status("❌ 错误: 请选择Excel文件而非文件夹", is_error=True)
-            return
-            
-        if not sheet:
-            messagebox.showwarning("提示", "请选择工作表")
-            return
-            
-        self.run_btn.config(state="disabled", text="正在处理...")
-        self.refresh_btn.config(state="disabled")
-        self.newly_added_paths.clear()
-        self._update_status("正在初始化...")
-        self.log("任务已启动...")
-        
-        threading.Thread(target=self.process, args=(path, sheet, col, mode), daemon=True).start()
-
-    def process(self, path, sheet_name, col_str, mode):
-        wb = None
-        try:
-            self.log(f"正在读取文件: {os.path.basename(path)}")
-            
-            col_idx = 0
-            for c in col_str.upper():
-                if 'A' <= c <= 'Z': col_idx = col_idx * 26 + (ord(c) - ord('A') + 1)
-            if col_idx == 0: col_idx = 1
-            
-            # 性能核心：加载图片需要 read_only=False，但 data_only=True 加快值读取
-            wb = load_workbook(path, data_only=True)
-            ws = wb[sheet_name]
-            
-            self.log("正在扫描图片资源...")
-            row_imgs = {}
-            if hasattr(ws, '_images'):
-                for img in ws._images:
-                    try:
-                        if not img.anchor: continue
-                        row = (img.anchor._from.row + 1) if hasattr(img.anchor, '_from') else getattr(img.anchor, 'row', None)
-                        if row is None: continue
-                        
-                        data = img.ref if isinstance(img.ref, bytes) else img._data()
-                        if hasattr(data, 'read'): data = data.read()
-                        
-                        if data:
-                            ext = img.format or 'png'
-                            ext_lower = ext.lower()
-                            
-                            if ext_lower == 'mpo':
-                                try:
-                                    img_obj = Image.open(BytesIO(data))
-                                    if img_obj.mode in ("RGBA", "P", "CMYK", "LA"):
-                                        img_obj = img_obj.convert("RGB")
-                                    output = BytesIO()
-                                    img_obj.save(output, format="JPEG", quality=95)
-                                    data = output.getvalue()
-                                    ext = 'jpg'
-                                except:
-                                    ext = 'jpg'
-                            
-                            row_imgs.setdefault(row, []).append((data, ext))
-                    except: continue
-
-            if not row_imgs:
-                self.msg_queue.put({"type": "log", "content": "提示: 未在选中的工作表中发现任何图片"})
-                self.msg_queue.put({"type": "error", "content": "未找到图片"})
-                return
-
-            self.output_dir = os.path.dirname(path)
-            
-            rows = sorted(row_imgs.items())
-            total = len(rows)
-            
-            self.log(f"找到 {total} 行包含图片，开始保存...")
-            
-            for i, (row, imgs) in enumerate(rows, 1):
-                percent = (i / total) * 100
-                self.msg_queue.put({"type": "progress", "percent": percent, "status": f"正在提取: {i}/{total} ({int(percent)}%)"})
-                
-                val = ws.cell(row=row, column=col_idx).value
-                name = "".join(c if c.isalnum() or c in (' ', '-', '_') else '_' for c in str(val or "Unnamed")).strip()
-                if not name: name = f"Row_{row}"
-
-                # 保存文件
-                if mode == "B": # 平铺模式
-                    for idx, (d, ext) in enumerate(imgs, 1):
-                        fname = f"{name}.{ext}" if len(imgs) == 1 else f"{name}_{idx}.{ext}"
-                        with open(os.path.join(self.output_dir, fname), "wb") as f: f.write(d)
-                else: # 归类模式
-                    s_dir = os.path.join(self.output_dir, name)
-                    os.makedirs(s_dir, exist_ok=True)
-                    for idx, (d, ext) in enumerate(imgs, 1):
-                        fname = f"{idx}.{ext}"
-                        with open(os.path.join(s_dir, fname), "wb") as f: f.write(d)
-
-                # 进度更新也通过队列
-                if i % 20 == 0 or i == total:
-                    self.msg_queue.put({
-                        "type": "progress",
-                        "value": (i / total) * 100,
-                        "status": f"进度: {i}/{total}"
-                    })
-
-            self.msg_queue.put({"type": "log", "content": f"✅ 提取完成！共保存 {total} 行图片"})
-            self.msg_queue.put({"type": "done"})
-            
-        except Exception as e:
-            self.msg_queue.put({"type": "log", "content": f"发生错误: {e}"})
-            self.msg_queue.put({"type": "error", "content": str(e)})
-        finally:
-            if wb: wb.close()
 
 if __name__ == "__main__":
     try:
