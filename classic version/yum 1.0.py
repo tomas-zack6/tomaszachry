@@ -82,6 +82,10 @@ class XiaoTuApp:
         self.balance_value = 0
         self.api_key_quota = {}
         self.balance_visible = False
+        self.balance_display_mode = "total"  # "total" or "api"
+
+        self._ui_notify_last_time = 0.0
+        self._ui_notify_throttle_sec = 0.5
 
         self.llm_prompt_text = ""
         self.llm_background = ""
@@ -95,12 +99,12 @@ class XiaoTuApp:
         self.reference_image_paths = []
         
         self.config_file = "config.json"
-        self.load_config()
-        
         self.config_service = ConfigService()
         self.config_service.set_config_file(self.config_file)
         self.config_service.load_config()
         self.config_service.load_oss_config()
+        
+        self._load_config_from_service()
         
         self.oss_client = OSSClient()
         self.oss_client.initialize(self.config_service.get_oss_config_for_init())
@@ -120,6 +124,7 @@ class XiaoTuApp:
             oss_client=self.oss_client,
             log_callback=self.app_logger.log,
             notify_callback=self._notify_ui_from_task_manager,
+            app_logger=self.app_logger,
         )
         self.task_manager.set_config_getter(self._get_ai_configs)
         self.task_manager.set_llm_fn(self._call_llm_for_prompt)
@@ -141,73 +146,59 @@ class XiaoTuApp:
         
         self.root.after(100, self.check_queue)
 
-    def load_config(self):
-        if os.path.exists(self.config_file):
-            try:
-                with open(self.config_file, "r", encoding="utf-8") as f:
-                    config = json.load(f)
-                    if "yumai_api_key" in config: self.yumai_api_key.set(config["yumai_api_key"])
-                    if "ai_prompt" in config: self.ai_prompt.set(config["ai_prompt"])
-                    if "ai_role" in config: self.ai_role.set(config["ai_role"])
-                    if "ai_model" in config:
-                        saved_model = config["ai_model"]
-                        valid_models = ["gemini-3.1-flash-image-preview", "gpt-image-1.5-all", "gemini-3-pro-image-preview", "gpt-image-2-all", "gpt-image-2"]
-                        if saved_model in valid_models:
-                            self.ai_model.set(saved_model)
-                    if "ai_role_type" in config:
-                        saved_role_type = config["ai_role_type"]
-                        if saved_role_type in ["通用图片", "参考图生图"]:
-                            self.ai_role_type.set(saved_role_type)
-                        else:
-                            self.ai_role_type.set("通用图片")
-                    if "role_prompts" in config:
-                        for role_type, prompt in config["role_prompts"].items():
-                            self.role_prompts[role_type] = prompt
-                    if "nano_aspect_ratio" in config: self.nano_aspect_ratio.set(config["nano_aspect_ratio"])
-                    if "nano_image_size" in config: self.nano_image_size.set(config["nano_image_size"])
-                    if "nano_thinking_level" in config: self.nano_thinking_level.set(config["nano_thinking_level"])
-                    if "retry_count" in config: self.retry_count.set(config["retry_count"])
-                    if "ai_retry_count" in config: self.ai_retry_count.set(config["ai_retry_count"])
-                    if "auto_switch_model" in config: self.auto_switch_model.set(config["auto_switch_model"])
-                    if "fallback_models" in config: self.fallback_models = config["fallback_models"]
-                    if "llm_model" in config: self.llm_model.set(config["llm_model"])
-                    if "pinned_models" in config:
-                        saved_pinned = config["pinned_models"]
-                        self.pinned_models = [m for m in saved_pinned if m in self.all_models]
-                    if "save_location_mode" in config: self.save_location_mode.set(config["save_location_mode"])
-                    if "save_folder_name" in config: self.save_folder_name.set(config["save_folder_name"])
-                    if "ai_timeout_minutes" in config: self.ai_timeout_minutes.set(config["ai_timeout_minutes"])
-                    if "file_name_suffix" in config: self.file_name_suffix.set(config["file_name_suffix"])
-            except Exception as e:
-                print(f"加载配置失败: {e}")
+    def _load_config_from_service(self):
+        cfg = self.config_service
+        self.yumai_api_key.set(cfg.get("yumai_api_key", ""))
+        self.ai_prompt.set(cfg.get("ai_prompt", ""))
+        self.ai_role.set(cfg.get("ai_role", ""))
+        saved_model = cfg.get("ai_model", "")
+        valid_models = ["gemini-3.1-flash-image-preview", "gpt-image-1.5-all", "gemini-3-pro-image-preview", "gpt-image-2-all", "gpt-image-2"]
+        if saved_model in valid_models:
+            self.ai_model.set(saved_model)
+        saved_role_type = cfg.get("ai_role_type", "")
+        if saved_role_type in ["通用图片", "参考图生图"]:
+            self.ai_role_type.set(saved_role_type)
+        role_prompts = cfg.get("role_prompts", {})
+        for role_type, prompt in role_prompts.items():
+            self.role_prompts[role_type] = prompt
+        self.nano_aspect_ratio.set(cfg.get("nano_aspect_ratio", "1:1"))
+        self.nano_image_size.set(cfg.get("nano_image_size", "2K"))
+        self.nano_thinking_level.set(cfg.get("nano_thinking_level", ""))
+        self.retry_count.set(cfg.get("retry_count", 3))
+        self.ai_retry_count.set(cfg.get("ai_retry_count", 3))
+        self.auto_switch_model.set(cfg.get("auto_switch_model", True))
+        self.fallback_models = cfg.get("fallback_models", ["gpt-image-1.5-all", "gemini-3.1-flash-image-preview"])
+        self.llm_model.set(cfg.get("llm_model", "auto"))
+        self.pinned_models = [m for m in cfg.get("pinned_models", []) if m in self.all_models]
+        self.save_location_mode.set(cfg.get("save_location_mode", "original"))
+        self.save_folder_name.set(cfg.get("save_folder_name", "AI优化"))
+        self.ai_timeout_minutes.set(cfg.get("ai_timeout_minutes", 10))
+        self.file_name_suffix.set(cfg.get("file_name_suffix", "Nano"))
+        self.balance_display_mode = cfg.get("balance_display_mode", "total")
 
-    def save_config(self):
-        config = {
-            "yumai_api_key": self.yumai_api_key.get(),
-            "ai_prompt": self.ai_prompt.get(),
-            "ai_role": self.ai_role.get(),
-            "ai_model": self.ai_model.get(),
-            "ai_role_type": self.ai_role_type.get(),
-            "role_prompts": self.role_prompts,
-            "nano_aspect_ratio": self.nano_aspect_ratio.get(),
-            "nano_image_size": self.nano_image_size.get(),
-            "nano_thinking_level": self.nano_thinking_level.get(),
-            "retry_count": self.retry_count.get(),
-            "ai_retry_count": self.ai_retry_count.get(),
-            "auto_switch_model": self.auto_switch_model.get(),
-            "fallback_models": self.fallback_models,
-            "llm_model": self.llm_model.get(),
-            "pinned_models": self.pinned_models,
-            "save_location_mode": self.save_location_mode.get(),
-            "save_folder_name": self.save_folder_name.get(),
-            "ai_timeout_minutes": self.ai_timeout_minutes.get(),
-            "file_name_suffix": self.file_name_suffix.get()
-        }
-        try:
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=4, ensure_ascii=False)
-        except Exception as e:
-            print(f"保存配置失败: {e}")
+    def _save_config_to_service(self):
+        cfg = self.config_service
+        cfg.set("yumai_api_key", self.yumai_api_key.get())
+        cfg.set("ai_prompt", self.ai_prompt.get())
+        cfg.set("ai_role", self.ai_role.get())
+        cfg.set("ai_model", self.ai_model.get())
+        cfg.set("ai_role_type", self.ai_role_type.get())
+        cfg.set("role_prompts", self.role_prompts)
+        cfg.set("nano_aspect_ratio", self.nano_aspect_ratio.get())
+        cfg.set("nano_image_size", self.nano_image_size.get())
+        cfg.set("nano_thinking_level", self.nano_thinking_level.get())
+        cfg.set("retry_count", self.retry_count.get())
+        cfg.set("ai_retry_count", self.ai_retry_count.get())
+        cfg.set("auto_switch_model", self.auto_switch_model.get())
+        cfg.set("fallback_models", self.fallback_models)
+        cfg.set("llm_model", self.llm_model.get())
+        cfg.set("pinned_models", self.pinned_models)
+        cfg.set("save_location_mode", self.save_location_mode.get())
+        cfg.set("save_folder_name", self.save_folder_name.get())
+        cfg.set("ai_timeout_minutes", self.ai_timeout_minutes.get())
+        cfg.set("file_name_suffix", self.file_name_suffix.get())
+        cfg.set("balance_display_mode", self.balance_display_mode)
+        cfg.save_config()
 
     def get_model_list(self):
         pinned = [m for m in self.pinned_models if m in self.all_models]
@@ -222,7 +213,7 @@ class XiaoTuApp:
         else:
             if model_name in self.all_models:
                 self.pinned_models.insert(0, model_name)
-        self.save_config()
+        self._save_config_to_service()
         self.update_model_combos()
 
     def update_model_combos(self):
@@ -280,6 +271,12 @@ class XiaoTuApp:
         self.log_text.see("end")
 
     def _notify_ui_from_task_manager(self):
+        import time
+        now = time.time()
+        if now - self._ui_notify_last_time < self._ui_notify_throttle_sec:
+            return
+        self._ui_notify_last_time = now
+
         summary = self.task_store.get_summary()
         self.msg_queue.put({
             "type": "progress",
@@ -480,7 +477,7 @@ class XiaoTuApp:
 
         
         # 余额显示标签
-        self.balance_label = tk.Label(top_bar, text="💰 API余额: --", bg="#ffffff", fg="#ff6b00", 
+        self.balance_label = tk.Label(top_bar, text="💰 余额: --", bg="#ffffff", fg="#ff6b00", 
                                      font=("Microsoft YaHei", 12, "bold"), cursor="hand2")
         self.balance_label.pack(side="left", padx=(5, 5), pady=10)
         self.balance_label.bind("<Button-1>", lambda e: self.refresh_balance())
@@ -1697,219 +1694,6 @@ class XiaoTuApp:
             self.log(" 用户触发恢复未完成任务...")
             self.task_manager.restore_unfinished_tasks(snapshot)
 
-    def _resubmit_pending_tasks(self):
-        """重新提交所有处理中和失败的任务"""
-        pending_tasks = list(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else []
-        failed_tasks = list(self._failed_task_list) if hasattr(self, '_failed_task_list') else []
-        
-        all_tasks = pending_tasks + failed_tasks
-        if not all_tasks:
-            self.log("⚠️ 没有正在处理或失败的任务")
-            return
-        
-        api_key = self.yumai_api_key.get().strip()
-        if not api_key:
-            messagebox.showwarning("提示", "请先在 API 设置中配置密钥。")
-            return
-        
-        self.log(f"📋 共 {len(all_tasks)} 个任务需要重新提交（进行中: {len(pending_tasks)}, 已失败: {len(failed_tasks)}）...")
-        
-        def do_resubmit():
-            total = len(all_tasks)
-            completed_count = 0
-            failed_count = 0
-            lock = threading.Lock()
-            
-            # 同步全局总任务数
-            with lock:
-                self.total_tasks = max(self.total_tasks, total)
-            
-            nano_client = NanoAPIClient(api_key=api_key)
-            current_model = self.ai_model.get()
-            role_desc = self.ai_role.get()
-            aspect_ratio = self.nano_aspect_ratio.get() or "1:1"
-            image_size = self.nano_image_size.get() or "2K"
-            thinking_level = self.nano_thinking_level.get() or None
-            quality = self.gpt_quality.get() or "auto"
-            
-            def resubmit_single_task(task_info):
-                nonlocal completed_count, failed_count, total
-                index = task_info["index"]
-                img_path = task_info["img_path"]
-                current_prompt = task_info.get("prompt", role_desc)
-                images_list = task_info.get("images_list", [])
-                
-                try:
-                    self.log(f"[{index}/{total}] 重新提交任务: {os.path.basename(img_path)}")
-                    
-                    resp_data = nano_client.generate_media(
-                        prompt=current_prompt,
-                        images=images_list,
-                        aspect_ratio=aspect_ratio,
-                        image_size=image_size,
-                        thinking_level=thinking_level,
-                        quality=quality,
-                        count=1,
-                        model=current_model
-                    )
-                    
-                    data = resp_data.get("data", {}) if resp_data else {}
-                    result_url = None
-                    new_task_id = None
-                    
-                    if isinstance(data, list) and len(data) > 0:
-                        first_item = data[0]
-                        if isinstance(first_item, dict):
-                            result_url = first_item.get("url") or first_item.get("b64_json")
-                    
-                    if not result_url and isinstance(data, dict):
-                        task_ids = data.get("task_ids") or data.get("任务ids") or data.get("taskIds") or []
-                        if task_ids:
-                            new_task_id = task_ids[0] if isinstance(task_ids, list) else task_ids
-                        else:
-                            new_task_id = data.get("task_id") or data.get("taskId") or data.get("任务id")
-                    
-                    if not new_task_id and not result_url:
-                        new_task_id = resp_data.get("task_id") or resp_data.get("taskId") or resp_data.get("任务id")
-                    
-                    if result_url:
-                        safe_log(f"[{index}/{total}] 重新提交后直接返回结果")
-                        self._download_and_save_ai_image(img_path, result_url)
-                        with lock:
-                            completed_count += 1
-                            pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                            failed_list_count = len(self._failed_task_list) if hasattr(self, '_failed_task_list') else 0
-                            self._update_progress(completed_count, failed_count + failed_list_count, total, pending_count)
-                        return
-                    
-                    if new_task_id:
-                        self.log(f"[{index}/{total}] 重新提交成功，新任务ID: {new_task_id}")
-                        
-                        timeout_minutes = self.ai_timeout_minutes.get()
-                        max_timeout_seconds = timeout_minutes * 60
-                        max_resubmit_retries = self.ai_retry_count.get()
-                        resubmit_retry = 0
-                        
-                        while resubmit_retry <= max_resubmit_retries:
-                            try:
-                                max_poll_retries = int(max_timeout_seconds / 3)
-                                poll_retries = 0
-                                poll_result_url = ""
-                                poll_start_time = time.time()
-                                
-                                while poll_retries < max_poll_retries:
-                                    elapsed = time.time() - poll_start_time
-                                    if elapsed > max_timeout_seconds:
-                                        raise Exception(f"任务超时({timeout_minutes}分钟)")
-                                    
-                                    try:
-                                        status_data = nano_client.get_task_status(new_task_id)
-                                        state = status_data.get("state", "")
-                                        is_final = status_data.get("is_final", False)
-                                        
-                                        if is_final:
-                                            if state == "success":
-                                                poll_result_url = status_data.get("result_url", "")
-                                                break
-                                            elif state == "failed":
-                                                error_msg = status_data.get("error", "未知错误")
-                                                raise Exception(f"任务失败: {error_msg}")
-                                    except Exception as e:
-                                        if "任务失败" in str(e) or "任务提交失败" in str(e) or "任务超时" in str(e):
-                                            raise
-                                    
-                                    threading.Event().wait(3)
-                                    poll_retries += 1
-                                
-                                if poll_result_url:
-                                    safe_log(f"[{index}/{total}] 生图完成，正在下载图片...")
-                                    self._download_and_save_ai_image(img_path, poll_result_url)
-                                    
-                                    # 从待处理队列中移除已完成的任务
-                                    if hasattr(self, '_pending_task_queue'):
-                                        self._pending_task_queue = [t for t in self._pending_task_queue if t["index"] != index]
-                                    # 从失败列表中移除（如果存在）
-                                    if hasattr(self, '_failed_task_list'):
-                                        self._failed_task_list = [t for t in self._failed_task_list if t["index"] != index]
-                                    
-                                    with lock:
-                                        completed_count += 1
-                                        pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                                        failed_list_count = len(self._failed_task_list) if hasattr(self, '_failed_task_list') else 0
-                                        self._update_progress(completed_count, failed_count + failed_list_count, total, pending_count)
-                                    return
-                                else:
-                                    raise Exception("任务超时或未返回结果")
-                                
-                            except Exception as e:
-                                error_str = str(e)
-                                if resubmit_retry < max_resubmit_retries:
-                                    resubmit_retry += 1
-                                    with lock:
-                                        total += 1
-                                        self.total_tasks = total
-                                    self.log(f"[{index}/{total}] {error_str}，再次重新提交... ({resubmit_retry}/{max_resubmit_retries})")
-                                    
-                                    try:
-                                        retry_resp = nano_client.generate_media(
-                                            prompt=current_prompt,
-                                            images=images_list,
-                                            aspect_ratio=aspect_ratio,
-                                            image_size=image_size,
-                                            thinking_level=thinking_level,
-                                            quality=quality,
-                                            count=1,
-                                            model=current_model
-                                        )
-                                        retry_data = retry_resp.get("data", {}) if retry_resp else {}
-                                        if isinstance(retry_data, dict):
-                                            retry_task_ids = retry_data.get("task_ids") or retry_data.get("任务ids") or []
-                                            if retry_task_ids:
-                                                new_task_id = retry_task_ids[0] if isinstance(retry_task_ids, list) else retry_task_ids
-                                            else:
-                                                new_task_id = retry_data.get("task_id") or retry_data.get("taskId")
-                                        if not new_task_id:
-                                            new_task_id = retry_resp.get("task_id") or retry_resp.get("taskId")
-                                        if new_task_id:
-                                            self.log(f"[{index}/{total}] 再次重新提交成功，新任务ID: {new_task_id}")
-                                            continue
-                                        else:
-                                            raise Exception("未返回task_id")
-                                    except Exception as retry_err:
-                                        raise Exception(f"重新提交失败: {retry_err}")
-                                else:
-                                    with lock:
-                                        failed_count += 1
-                                        pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                                        failed_list_count = len(self._failed_task_list) if hasattr(self, '_failed_task_list') else 0
-                                        self._update_progress(completed_count, failed_count + failed_list_count, total, pending_count)
-                                    safe_log(f"任务失败: {os.path.basename(img_path)} - {error_str}")
-                                    return
-                    else:
-                        raise Exception("重新提交未返回task_id或结果")
-                        
-                except Exception as e:
-                    with lock:
-                        failed_count += 1
-                        pending_count = len(self._pending_task_queue) if hasattr(self, '_pending_task_queue') else 0
-                        failed_list_count = len(self._failed_task_list) if hasattr(self, '_failed_task_list') else 0
-                        self._update_progress(completed_count, failed_count + failed_list_count, total, pending_count)
-                    safe_log(f"重新提交失败: {os.path.basename(img_path)} - {e}")
-            
-            threads = []
-            for task_info in all_tasks:
-                t = threading.Thread(target=resubmit_single_task, args=(task_info,), daemon=True)
-                threads.append(t)
-                t.start()
-            
-            for t in threads:
-                t.join()
-            
-            self.log(f"🎉 重新提交完成 - 成功: {completed_count}, 失败: {failed_count}")
-            self.msg_queue.put({"type": "done"})
-        
-        threading.Thread(target=do_resubmit, daemon=True).start()
-
     def _update_progress(self, completed, failed, total, pending=None):
         self.total_tasks = total  # 同步到全局供UI显示
         percent = ((completed + failed) / total) * 100 if total > 0 else 0
@@ -2051,84 +1835,6 @@ class XiaoTuApp:
         else:
             raise Exception(f"LLM 调用失败 (HTTP {resp.status_code})")
 
-    def _save_ai_image_data(self, img_path, data):
-        dir_name = os.path.dirname(img_path)
-        base_name = os.path.splitext(os.path.basename(img_path))[0]
-        
-        # 根据保存设置决定保存路径
-        if self.save_location_mode.get() == "new_folder":
-            folder_name = self.save_folder_name.get().strip()
-            if not folder_name:
-                folder_name = "AI优化"
-            dir_name = os.path.join(dir_name, folder_name)
-            os.makedirs(dir_name, exist_ok=True)
-        
-        suffix = self.file_name_suffix.get().strip()
-        if not suffix:
-            suffix = "Nano"
-        prefix = f"{suffix} "
-        
-        existing_files = [f for f in os.listdir(dir_name) if f.startswith(f"{base_name}_{prefix}")]
-        next_num = len(existing_files) + 1
-        save_name = f"{base_name}_{prefix}{next_num}.png"
-        save_path = os.path.join(dir_name, save_name)
-        
-        with open(save_path, "wb") as f:
-            f.write(data)
-        
-        self.log(f"已保存: {save_name}")
-        self.msg_queue.put({"type": "ai_done", "path": save_path})
-
-    def _download_and_save_ai_image(self, img_path, url):
-        # 检查是否已经下载保存过（重试场景下，第一次已成功）
-        dir_name = os.path.dirname(img_path)
-        base_name = os.path.splitext(os.path.basename(img_path))[0]
-        
-        if self.save_location_mode.get() == "new_folder":
-            folder_name = self.save_folder_name.get().strip()
-            if not folder_name:
-                folder_name = "AI优化"
-            dir_name = os.path.join(dir_name, folder_name)
-        
-        suffix = self.file_name_suffix.get().strip()
-        if not suffix:
-            suffix = "Nano"
-        prefix = f"{suffix} "
-        
-        if os.path.exists(dir_name):
-            existing_files = [f for f in os.listdir(dir_name) if f.startswith(f"{base_name}_{prefix}")]
-            if existing_files:
-                self.log(f"⏭️ 已存在: {existing_files[0]}，跳过重复下载")
-                return
-        
-        max_download_retries = 3
-        download_retry = 0
-        last_error = ""
-        
-        while download_retry < max_download_retries:
-            try:
-                resp = requests.get(url, timeout=60)
-                if resp.status_code == 200:
-                    self._save_ai_image_data(img_path, resp.content)
-                    return
-                else:
-                    last_error = f"下载失败 ({resp.status_code})"
-            except Exception as e:
-                last_error = str(e)
-            
-            download_retry += 1
-            if download_retry < max_download_retries:
-                self.log(f"下载失败，2秒后重试... ({download_retry}/{max_download_retries})")
-                threading.Event().wait(2)
-        
-        raise Exception(f"下载优化后的图片失败（已重试{max_download_retries}次）: {last_error}")
-
-
-
-
-
-
-
     def delete_selected(self):
         """删除选中的文件或文件夹"""
         selected = list(self.selected_paths)
@@ -2168,17 +1874,17 @@ class XiaoTuApp:
         """查询并显示/隐藏算力余额"""
         api_key = self.yumai_api_key.get().strip()
         if not api_key:
-            self.balance_label.config(text="💰 API余额: 未设置Key")
+            self.balance_label.config(text="💰 余额: 未设置Key")
             if not silent:
                 self._update_status("⚠️ 请先在设置中配置 API Key", is_error=True)
             return
         
         if self.balance_visible:
-            self.balance_label.config(text="💰 API余额: --")
+            self.balance_label.config(text="💰 余额: --")
             self.balance_visible = False
             return
         
-        self.balance_label.config(text="💰 API余额: 查询中...")
+        self.balance_label.config(text="💰 余额: 查询中...")
         
         import threading
         def query_balance():
@@ -2201,23 +1907,30 @@ class XiaoTuApp:
                     self.balance_value = balance
                     self.api_key_quota = quota
                     
-                    if limit > 0:
-                        balance_text = f"💰 API余额: {remaining:.1f}"
+                    # 根据显示模式生成文本
+                    if self.balance_display_mode == "total":
+                        balance_text = f"💰 余额: {balance:.1f}"
                     else:
-                        balance_text = f"💰 API余额: 无限制"
+                        if limit > 0:
+                            balance_text = f"💰 余额: {remaining:.1f}"
+                        else:
+                            balance_text = f"💰 余额: 无限制"
                     
                     self.balance_visible = True
                     self.root.after(0, lambda: self.balance_label.config(text=balance_text))
                     if not silent:
-                        self._update_status(f"✅ 余额查询成功: {remaining:.1f} 算力")
+                        if self.balance_display_mode == "total":
+                            self._update_status(f"✅ 余额查询成功: 总余额 {balance:.1f} 算力")
+                        else:
+                            self._update_status(f"✅ 余额查询成功: API余额 {remaining:.1f} 算力")
                 else:
                     error_msg = f"查询失败 (HTTP {resp.status_code})"
-                    self.root.after(0, lambda: self.balance_label.config(text="💰 API余额: 查询失败"))
+                    self.root.after(0, lambda: self.balance_label.config(text="💰 余额: 查询失败"))
                     if not silent:
                         self._update_status(f"❌ {error_msg}", is_error=True)
                     
             except Exception as e:
-                self.root.after(0, lambda: self.balance_label.config(text="💰 API余额: 网络错误"))
+                self.root.after(0, lambda: self.balance_label.config(text="💰 余额: 网络错误"))
                 if not silent:
                     self._update_status(f"❌ 余额查询失败: {e}", is_error=True)
         
@@ -2339,7 +2052,7 @@ class XiaoTuApp:
             if self.ai_role_type.get() in self.role_prompts:
                 self.ai_role.set(self.role_prompts[self.ai_role_type.get()])
             
-            self.save_config()
+            self._save_config_to_service()
             ai_win.destroy()
             self._update_status("✅ AI角色设置已保存")
 
@@ -2435,6 +2148,42 @@ class XiaoTuApp:
                                              toggle_visibility, bg="#ffffff", width=120)
         toggle_btn.pack(pady=5)
 
+        # 余额显示模式设置
+        balance_group = tk.LabelFrame(inner, text="余额显示设置", bg="#f5f5f5", font=self.default_font, padx=10, pady=10)
+        balance_group.pack(fill="x", pady=10)
+        
+        balance_row = tk.Frame(balance_group, bg="#f5f5f5")
+        balance_row.pack(fill="x", pady=5)
+        tk.Label(balance_row, text="余额显示类型:", bg="#f5f5f5", font=self.default_font, width=15, anchor="w").pack(side="left")
+        
+        self.balance_display_var = tk.StringVar(value="总余额" if self.balance_display_mode == "total" else "API余额")
+        balance_combo = ttk.Combobox(balance_row, textvariable=self.balance_display_var, 
+                                     values=["总余额", "API余额"], state="readonly", width=10, font=self.default_font)
+        balance_combo.pack(side="left", padx=5)
+        
+        tk.Label(balance_row, text="(总余额: 账户总额度 | API余额: 当前Key可用额度)", 
+                 bg="#f5f5f5", font=("Microsoft YaHei", 9), fg="#666666").pack(side="left", padx=(5, 0))
+        
+        def on_balance_mode_change(*args):
+            display_val = self.balance_display_var.get()
+            self.balance_display_mode = "total" if display_val == "总余额" else "api"
+            # 如果余额已显示，立即刷新显示
+            if self.balance_visible:
+                balance = self.balance_value
+                quota = self.api_key_quota
+                limit = quota.get("limit", 0)
+                remaining = quota.get("remaining", 0)
+                if self.balance_display_mode == "total":
+                    balance_text = f"💰 余额: {balance:.1f}"
+                else:
+                    if limit > 0:
+                        balance_text = f"💰 余额: {remaining:.1f}"
+                    else:
+                        balance_text = f"💰 余额: 无限制"
+                self.balance_label.config(text=balance_text)
+        
+        self.balance_display_var.trace_add("write", on_balance_mode_change)
+
         retry_group = tk.LabelFrame(inner, text="OSS图片上传失败重试设置", bg="#f5f5f5", font=self.default_font, padx=10, pady=10)
         retry_group.pack(fill="x", pady=10)
         
@@ -2522,7 +2271,7 @@ class XiaoTuApp:
             var.trace_add("write", lambda *args: update_fallback_models())
 
         def save_api_settings():
-            self.save_config()
+            self._save_config_to_service()
             self._update_status("API 设置已保存")
 
         btn_w = 80
@@ -2578,19 +2327,6 @@ class XiaoTuApp:
         save_btn = self.create_rounded_button(btn_frame, "保存 OSS 配置", save_oss_config, bg="#333333", fg="white", width=120)
         save_btn.pack()
 
-    def log(self, msg, is_error=False):
-        """通用的日志接口，支持跨线程调用"""
-        if threading.current_thread() is threading.main_thread():
-            self._safe_log(msg, is_error)
-        else:
-            self.msg_queue.put({"type": "log", "content": msg, "is_error": is_error})
-
-    def _safe_log(self, msg, is_error=False):
-        """主线程安全的日志更新"""
-        self._update_status(f"📢 {msg}", is_error)
-        self.log_text.insert("end", f"{msg}\n")
-        self.log_text.see("end")
-
     def toggle_log(self):
         """切换日志面板显示/隐藏"""
         self.show_log = not self.show_log
@@ -2630,6 +2366,14 @@ if __name__ == "__main__":
     try:
         root = tk.Tk()
         app = XiaoTuApp(root)
+
+        def on_window_close():
+            app.task_manager.shutdown()
+            from http_client import HttpClient
+            HttpClient().close()
+            root.destroy()
+
+        root.protocol("WM_DELETE_WINDOW", on_window_close)
         root.mainloop()
     except KeyboardInterrupt:
-        pass # 优雅退出，不显示报错信息
+        pass
