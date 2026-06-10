@@ -63,9 +63,11 @@ class ImageTask:
     save_dir: str = ""
     save_suffix: str = "Nano"
     is_result_saved: bool = False
+    save_slot_acquired: bool = False
     is_duplicate_resolved: bool = False
     final_outcome: str = ""
     attempts: List[AttemptRecord] = field(default_factory=list)
+    max_auto_retries: int = 1
 
     def update_timestamp(self):
         self.updated_at = time.time()
@@ -74,3 +76,20 @@ class ImageTask:
         self.attempts.append(attempt)
         self.attempt_no = attempt.attempt_no
         self.update_timestamp()
+
+    def reset_for_retry(self):
+        self.status = TaskStatus.CREATED
+        self.current_task_id = None
+        self.error_message = ""
+        self.result_url = ""
+        self.save_slot_acquired = False
+        self.is_duplicate_resolved = False
+        self.final_outcome = ""
+        self.update_timestamp()
+
+    def can_auto_retry(self) -> bool:
+        timeout_retries = sum(
+            1 for a in self.attempts
+            if a.retry_reason == RetryReason.POLL_TIMEOUT.value
+        )
+        return timeout_retries < self.max_auto_retries

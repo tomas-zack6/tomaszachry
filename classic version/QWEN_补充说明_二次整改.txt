@@ -1,0 +1,75 @@
+QWEN 补充整改清单（只保留要改的部分）
+
+1. 自动重试闭环
+- 明确自动重试覆盖哪些失败场景。
+- 确保轮询超时后的自动重新提交逻辑真实可用。
+- 确保 execution_total 在自动重试时严格递增。
+- 确保自动重试后的 AttemptRecord 记录完整。
+
+2. shutdown 收尾
+- 明确 shutdown 的关闭策略。
+- 确认 snapshot 线程、executors、HttpClient 关闭顺序一致。
+- 说明 wait=False 是否是刻意设计，以及它对未完成任务和快照一致性的影响。
+
+3. HttpClient / NanoAPIClient 边界
+- 继续收紧 HttpClient 与 NanoAPIClient 的职责边界。
+- 避免 HTTP 层与 API 层重复重试。
+- 尽量输出标准异常，不要继续大量抛通用 Exception。
+
+4. ConfigService
+- 给关键配置项增加校验和回退。
+- 重点检查：ai_timeout_minutes、retry_count、ai_retry_count、save_location_mode、file_name_suffix。
+- 配置加载失败尽量走 logger，不要只 print。
+
+5. RuntimeState
+- 给 snapshot version 增加显式兼容入口。
+- 说明不兼容版本如何处理。
+- 确保恢复链路在快照版本变化时不会直接出错。
+
+6. AttemptRecord
+- 让 AttemptRecord 更准确记录真实生命周期。
+- 确保 start_time、end_time、retry_reason、实际执行模型记录准确。
+- 验证提交重试、轮询失败、自动超时重提三条路径。
+
+7. 日志体系
+- 继续把 ConfigService、RuntimeState、OSSClient、NanoClient 等基础设施模块接入统一 logger。
+- 不要再让 print 成为主排障手段。
+- 关键日志至少能定位 task_uid、stage、source_name。
+
+8. 异常体系
+- 再收窄一轮关键链路中的 except Exception。
+- 优先处理：AIPipeline、NanoClient、DownloadService、RuntimeState、OSSClient。
+- 能用标准异常的地方尽量不要再混用通用异常。
+
+9. msg_queue / UI 刷新
+- 检查 300 任务下 msg_queue 是否会积压。
+- 如有积压，优先考虑：
+  - progress 事件合并
+  - 丢弃过时中间态进度
+  - 高频日志降采样
+- 目标是 UI 不堵、状态正确、关键日志可见。
+
+10. 恢复专项验证
+- 验证以下场景：
+  - 正在下载时强制关闭
+  - 已抢占保存资格但未落盘时关闭
+  - 快照刚写入时中断
+  - 恢复后立刻再次重试
+- 确保恢复后统计、日志、保存结果一致，不重复保存，不状态卡死。
+
+11. Excel 链路收尾
+- 检查 Excel 模式出错时按钮状态是否一致恢复。
+- 检查日志是否统一。
+- 检查资源是否完整关闭。
+
+12. 交付时必须明确回答
+- 自动重试具体覆盖哪些场景。
+- execution_total 在自动重试和恢复后是否严格正确。
+- AttemptRecord 是否能完整反映真实执行生命周期。
+- shutdown 策略是什么，为什么这样选。
+- ConfigService 已增加了哪些关键字段校验。
+- snapshot version 不兼容时怎么处理。
+- 关键基础设施模块还有哪些地方仍然在用 print 或通用异常。
+- 300 任务下 msg_queue 是否会积压。
+- 中断恢复场景是否验证过。
+- Excel 链路是否做了基础收尾验证。

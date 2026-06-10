@@ -3,6 +3,7 @@ import time
 import requests
 from typing import Optional, Dict, Any, List
 from http_client import HttpClient
+from pipeline_exceptions import NetworkError, APIError
 
 
 class NanoAPIClient:
@@ -18,9 +19,15 @@ class NanoAPIClient:
         }
 
     def _request(self, method: str, endpoint: str, **kwargs) -> Dict[str, Any]:
+        """
+        发起HTTP请求。
+        
+        重试边界说明：
+        - HttpClient层已配置底层重试（针对429/500/502/503/504），自动处理网络抖动
+        - 本层只处理HttpClient重试后仍然失败的情况，以及业务层错误（API返回错误码）
+        - 不再对429等HTTP层已处理的错误进行重复重试
+        """
         url = f"{self.base_url}{endpoint}"
-        max_retries = 2
-        retry_delay = 1
 
         timeout_config = {
             '/v1/media/generate': (10, 90),
@@ -33,62 +40,49 @@ class NanoAPIClient:
                 timeout = t
                 break
 
-        for attempt in range(max_retries):
-            try:
-                kwargs['headers'] = self._build_headers()
-                kwargs['timeout'] = timeout
+        try:
+            kwargs['headers'] = self._build_headers()
+            kwargs['timeout'] = timeout
 
-                response = self._client.request(method, url, **kwargs)
+            response = self._client.request(method, url, **kwargs)
 
-                if response.status_code >= 400:
-                    error_msg = f"HTTP {response.status_code}: {response.text[:500]}"
-                    if response.status_code == 429 and attempt < max_retries - 1:
-                        wait_time = retry_delay * (attempt + 1)
-                        time.sleep(wait_time)
-                        continue
-                    raise Exception(error_msg)
+            if response.status_code >= 400:
+                error_msg = f"HTTP {response.status_code}: {response.text[:500]}"
+                raise APIError(error_msg, status_code=response.status_code)
 
-                json_data = response.json()
+            json_data = response.json()
 
-                if isinstance(json_data, dict):
-                    code = json_data.get("code")
-                    if code and code != 200:
-                        error_msg = json_data.get("msg") or json_data.get("message") or "未知错误"
-                        error_data = json_data.get("data", {})
-                        if isinstance(error_data, dict):
-                            detail = error_data.get("详情") or error_data.get("detail") or error_data.get("error")
-                            if detail:
-                                error_msg = f"{error_msg}: {detail}"
-                        raise Exception(f"API 错误 (code={code}): {error_msg}")
+            if isinstance(json_data, dict):
+                code = json_data.get("code")
+                if code and code != 200:
+                    error_msg = json_data.get("msg") or json_data.get("message") or "未知错误"
+                    error_data = json_data.get("data", {})
+                    if isinstance(error_data, dict):
+                        detail = error_data.get("详情") or error_data.get("detail") or error_data.get("error")
+                        if detail:
+                            error_msg = f"{error_msg}: {detail}"
+                    raise APIError(f"API 错误 (code={code}): {error_msg}")
 
-                return json_data
+            return json_data
 
-            except requests.exceptions.ConnectionError as e:
-                error_detail = str(e)
-                if "10054" in error_detail or "ConnectionResetError" in error_detail:
-                    if attempt < max_retries - 1:
-                        wait_time = retry_delay * (attempt + 1)
-                        time.sleep(wait_time)
-                        continue
-                    else:
-                        raise Exception(f"网络连接失败：服务器强制断开连接。请检查网络连接或稍后重试。(已重试{max_retries}次)")
-                else:
-                    raise Exception(f"网络连接错误：{error_detail}")
+        except (NetworkError, APIError):
+            raise
+        except requests.exceptions.ConnectionError as e:
+            error_detail = str(e)
+            if "10054" in error_detail or "ConnectionResetError" in error_detail:
+                raise NetworkError(f"网络连接失败：服务器强制断开连接。请检查网络连接或稍后重试。")
+            else:
+                raise NetworkError(f"网络连接错误：{error_detail}")
 
-            except requests.exceptions.Timeout as e:
-                if attempt < max_retries - 1:
-                    wait_time = retry_delay * (attempt + 1)
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    raise Exception(f"请求超时：服务器响应超时。(已重试{max_retries}次)")
+        except requests.exceptions.Timeout as e:
+            raise NetworkError(f"请求超时：服务器响应超时。")
 
-            except requests.exceptions.RequestException as e:
-                raise Exception(f"网络请求失败：{e}")
-            except json.JSONDecodeError as e:
-                raise Exception(f"响应数据格式错误：无法解析服务器返回的数据")
-            except Exception as e:
-                raise
+        except requests.exceptions.RequestException as e:
+            raise NetworkError(f"网络请求失败：{e}")
+        except json.JSONDecodeError as e:
+            raise APIError(f"响应数据格式错误：无法解析服务器返回的数据")
+        except Exception as e:
+            raise APIError(f"未知错误：{e}")
 
     def generate_media(
         self,

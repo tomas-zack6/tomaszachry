@@ -4,6 +4,7 @@ import time
 from typing import Optional, Tuple, Callable
 from task_models import ImageTask, TaskStatus
 from file_naming import FileNamingService
+from pipeline_exceptions import DownloadError
 
 
 class DownloadService:
@@ -30,7 +31,7 @@ class DownloadService:
                 if attempt < max_retries - 1:
                     time.sleep(2 * (attempt + 1))
                     continue
-                raise Exception(f"下载失败: {e}")
+                raise DownloadError(f"下载失败: {e}")
 
     def save_if_first_success(
         self,
@@ -43,7 +44,7 @@ class DownloadService:
 
         if not acquired:
             if log_callback:
-                log_callback(f"💾 [{task.display_index}] 跳过重复保存: {task.source_name}", False)
+                log_callback(f"[{task.display_index}] 跳过重复保存: {task.source_name}", False)
             return False, "跳过重复保存"
 
         try:
@@ -57,13 +58,15 @@ class DownloadService:
             task.saved_path = save_path
 
             if log_callback:
-                log_callback(f"💾 [{task.display_index}] 保存成功: {task.source_name} -> {save_path}", False)
+                log_callback(f"[{task.display_index}] 保存成功: {task.source_name} -> {save_path}", False)
 
             return True, save_path
 
+        except DownloadError:
+            raise
         except Exception as e:
-            self._task_store.mark_failed(task.task_uid, str(e))
+            self._task_store.release_save_slot(task.task_uid)
             task.error_message = str(e)
             if log_callback:
-                log_callback(f"❌ [{task.display_index}] 保存失败: {task.source_name} - {e}", True)
+                log_callback(f"[{task.display_index}] 保存失败: {task.source_name} - {e}", True)
             return False, str(e)

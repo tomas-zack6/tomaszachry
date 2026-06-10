@@ -1,10 +1,11 @@
 {
-  "timestamp": 1780049141.3296568,
+  "version": 1,
+  "timestamp": 1780988706.7042885,
   "config_summary": {
     "model": "gpt-image-2",
-    "prompt": "1. 去除图片上的LOGO、水印、文字，注意不要对图片进行任何形式的裁切、变形、缩放或移动\n2. 提升图片清晰度和画质\n3. 保持原图的比例，",
+    "prompt": "优化一下清晰度然后改为白底，然后去掉LOGO 和 WM7 文字",
     "save_suffix": "Nano",
-    "save_location_mode": "new_folder"
+    "save_location_mode": "original"
   },
   "tasks": []
 }
